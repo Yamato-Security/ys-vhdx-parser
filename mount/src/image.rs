@@ -190,8 +190,43 @@ pub struct FileReader {
     image: Arc<Image>,
     volume: usize,
     record: u64,
+    /// `None` for the unnamed `$DATA` stream.
+    stream: Option<Stream>,
     size: u64,
     position: u64,
+}
+
+/// A named attribute stream of a record, read with [`Image::stream_reader`]. A file's content
+/// is its unnamed `$DATA` stream, read with [`Image::file_reader`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Stream {
+    /// A named `$DATA` stream, such as `$J` of `$Extend\$UsnJrnl` or `$SDS` of `$Secure`.
+    Data(String),
+    /// A named `$INDEX_ALLOCATION`, such as a directory's `$I30`: its INDX records as they are
+    /// on disk, without the update sequence fixups applied. A small index that fits in the
+    /// record's `$INDEX_ROOT` has none.
+    IndexAllocation(String),
+}
+
+impl Stream {
+    /// The attribute type and name.
+    fn attribute(&self) -> (u32, &str) {
+        match self {
+            Stream::Data(name) => (ATTR_DATA, name),
+            Stream::IndexAllocation(name) => (ATTR_INDEX_ALLOCATION, name),
+        }
+    }
+}
+
+/// As NTFS names it: `$DATA:$J`, `$INDEX_ALLOCATION:$I30`.
+impl std::fmt::Display for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stream::Data(name) => write!(f, "$DATA:{name}"),
+            Stream::IndexAllocation(name) => write!(f, "$INDEX_ALLOCATION:{name}"),
+        }
+    }
 }
 
 impl Image {
@@ -214,14 +249,57 @@ impl Image {
             image: self.clone(),
             volume,
             record,
+            stream: None,
             size: stat.size,
             position: 0,
         })
     }
+
+    /// Open a named stream of a record (a file's or a directory's) for streaming reads, keeping
+    /// the image alive for the reader. `None` when the record has no such stream. The stream's
+    /// name is matched case-insensitively, as NTFS does. The stream is put together from every
+    /// record its `$ATTRIBUTE_LIST` names; sparse runs and the part past its initialized size
+    /// read as zeros, and sparse runs without reading the disk.
+    ///
+    /// # Errors
+    /// When the stream name is empty (`InvalidInput`), the volume index or record is invalid,
+    /// the record isn't in use, or the stream's attributes can't be read or are incomplete.
+    pub fn stream_reader(
+        self: &Arc<Self>,
+        volume: usize,
+        record: u64,
+        stream: &Stream,
+    ) -> io::Result<Option<FileReader>> {
+        if stream.attribute().1.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a named stream needs a name",
+            ));
+        }
+        let selected = self.volumes.get(volume).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "volume index out of range")
+        })?;
+        let bytes = selected.fs.read_record(record).map_err(other)?;
+        if MftRecordHeader::parse(&bytes).map_err(other)?.flags & RECORD_IN_USE == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "record not in use"));
+        }
+        let layout = selected.layout(record, Some(stream))?;
+        if matches!(*layout, Layout::Empty) {
+            return Ok(None);
+        }
+        Ok(Some(FileReader {
+            image: self.clone(),
+            volume,
+            record,
+            stream: Some(stream.clone()),
+            size: layout.size(),
+            position: 0,
+        }))
+    }
 }
 
 impl FileReader {
-    /// The file's unnamed data-stream length in bytes.
+    /// The stream's length in bytes: a file's unnamed data stream, or the named stream opened.
     pub fn len(&self) -> u64 {
         self.size
     }
@@ -239,7 +317,12 @@ impl Read for FileReader {
         if count == 0 {
             return Ok(0);
         }
-        let data = self.image.volumes[self.volume].read(self.record, self.position, count)?;
+        let data = self.image.volumes[self.volume].read_stream(
+            self.record,
+            self.stream.as_ref(),
+            self.position,
+            count,
+        )?;
         if data.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -286,9 +369,9 @@ pub struct Stat {
     pub accessed: Filetime,
 }
 
-/// Where a file's content is.
+/// Where a stream's content is.
 enum Layout {
-    /// No unnamed `$DATA` stream.
+    /// No such stream.
     Empty,
     /// In the record.
     Resident(Vec<u8>),
@@ -299,8 +382,13 @@ enum Layout {
         size: u64,
         initialized: u64,
     },
-    /// Compressed data is materialized only when read, never for getattr/stat.
-    Compressed { size: u64, initialized: u64 },
+    /// Compressed data is materialized only when read, never for getattr/stat. `name` is the
+    /// stream's name as on disk (`None` for the unnamed stream).
+    Compressed {
+        name: Option<String>,
+        size: u64,
+        initialized: u64,
+    },
     /// Content that can't be read (EFS-encrypted, or compressed and too large), and its size.
     Unreadable(u64, &'static str),
 }
@@ -317,9 +405,13 @@ impl Layout {
     }
 }
 
+/// A stream of a record: `None` for its unnamed `$DATA` stream. Caches are keyed by it, so a named
+/// stream never stands in for the unnamed stream of the same record.
+type StreamKey = (u64, Option<Stream>);
+
 #[derive(Default)]
 struct CompressedCache {
-    files: HashMap<u64, Arc<Vec<u8>>>,
+    files: HashMap<StreamKey, Arc<Vec<u8>>>,
     bytes: u64,
 }
 
@@ -333,7 +425,7 @@ pub struct Volume {
     /// For reading file content (the file system keeps its own reader for records).
     data: Mutex<Window>,
     cluster_size: u64,
-    layouts: Mutex<HashMap<u64, Arc<Layout>>>,
+    layouts: Mutex<HashMap<StreamKey, Arc<Layout>>>,
     directories: Mutex<HashMap<u64, Arc<Vec<Entry>>>>,
     compressed: Mutex<CompressedCache>,
 }
@@ -429,47 +521,25 @@ impl Volume {
         if !index.is_large {
             return Ok(entries);
         }
-        let mut pieces: Vec<(u64, u64, usize, &Attribute)> = pieces
+        let pieces: Vec<(usize, &Attribute)> = pieces
             .iter()
             .filter(|(_, a)| a.name == root.name)
-            .map(|(at, a)| match a.body {
-                AttributeBody::NonResident {
-                    start_vcn,
-                    last_vcn,
-                    ..
-                } => Ok((start_vcn, last_vcn, *at, a)),
-                AttributeBody::Resident { .. } => Err(io::Error::other(format!(
-                    "the $INDEX_ALLOCATION of directory record {record} is resident"
-                ))),
-            })
-            .collect::<io::Result<_>>()?;
+            .map(|(at, a)| (*at, a))
+            .collect();
         if pieces.is_empty() {
             return Err(io::Error::other(format!(
                 "the index of directory record {record} has no $INDEX_ALLOCATION"
             )));
         }
-        pieces.sort_by_key(|(start, ..)| *start);
-        let mut runs = Vec::new();
-        let mut size = 0;
-        let mut next = 0u64;
-        for (start, last, at, attribute) in &pieces {
-            if *start != next || last < start {
-                return Err(io::Error::other(format!(
-                    "the $INDEX_ALLOCATION of directory record {record} is incomplete: a piece covers VCNs {start}-{last}, the next should start at {next}"
-                )));
-            }
-            if let AttributeBody::NonResident { real_size, .. } = attribute.body
-                && *start == 0
-            {
-                size = real_size;
-            }
-            runs.extend(
-                ntfs_core::data::attribute_runlist(&records[*at], attribute).map_err(other)?,
-            );
-            next = last
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("VCN overflows"))?;
-        }
+        let (runs, first) = assemble(
+            &records,
+            pieces,
+            &format!("the $INDEX_ALLOCATION of directory record {record}"),
+        )?;
+        let size = match first.body {
+            AttributeBody::NonResident { real_size, .. } => real_size,
+            AttributeBody::Resident { .. } => 0,
+        };
         if size > MAX_INDEX_ALLOCATION {
             return Err(io::Error::other(format!(
                 "the $INDEX_ALLOCATION of directory record {record} is too large to read ({size} bytes)"
@@ -537,7 +607,7 @@ impl Volume {
         let size = if directory {
             0
         } else {
-            self.layout(record)?.size()
+            self.layout(record, None)?.size()
         };
         Ok(Stat {
             directory,
@@ -554,7 +624,18 @@ impl Volume {
     /// # Errors
     /// When the content can't be read.
     pub fn read(&self, record: u64, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let layout = self.layout(record)?;
+        self.read_stream(record, None, offset, len)
+    }
+
+    /// [`Volume::read`] of a record's `stream`, or of its unnamed `$DATA` stream for `None`.
+    fn read_stream(
+        &self,
+        record: u64,
+        stream: Option<&Stream>,
+        offset: u64,
+        len: usize,
+    ) -> io::Result<Vec<u8>> {
+        let layout = self.layout(record, stream)?;
         let size = layout.size();
         let end = offset.saturating_add(len as u64).min(size);
         if offset >= end {
@@ -564,8 +645,13 @@ impl Volume {
         match &*layout {
             Layout::Empty => Ok(Vec::new()),
             Layout::Resident(bytes) => Ok(bytes[from..to].to_vec()),
-            Layout::Compressed { size, initialized } => {
-                let bytes = self.compressed_content(record, *size, *initialized)?;
+            Layout::Compressed {
+                name,
+                size,
+                initialized,
+            } => {
+                let bytes =
+                    self.compressed_content(record, stream, name.as_deref(), *size, *initialized)?;
                 Ok(bytes[from..to].to_vec())
             }
             Layout::Unreadable(_, why) => Err(io::Error::other(*why)),
@@ -588,11 +674,14 @@ impl Volume {
     fn compressed_content(
         &self,
         record: u64,
+        stream: Option<&Stream>,
+        name: Option<&str>,
         size: u64,
         initialized: u64,
     ) -> io::Result<Arc<Vec<u8>>> {
+        let key = (record, stream.cloned());
         let mut cache = lock(&self.compressed)?;
-        if let Some(bytes) = cache.files.get(&record) {
+        if let Some(bytes) = cache.files.get(&key) {
             return Ok(bytes.clone());
         }
         if cache.files.len() >= LAYOUT_CACHE
@@ -605,7 +694,7 @@ impl Volume {
         // allocate a separate decompressed copy.
         let mut bytes = self
             .fs
-            .read_data_by_record(record, None, size)
+            .read_data_by_record(record, name, size)
             .map_err(other)?;
         if bytes.len() as u64 != size {
             return Err(io::Error::new(
@@ -616,53 +705,73 @@ impl Volume {
         bytes[initialized.min(size) as usize..].fill(0);
         let bytes = Arc::new(bytes);
         cache.bytes += size;
-        cache.files.insert(record, bytes.clone());
+        cache.files.insert(key, bytes.clone());
         Ok(bytes)
     }
 
-    /// Where file `record`'s content is, from its records (an attribute list's included).
-    fn layout(&self, record: u64) -> io::Result<Arc<Layout>> {
-        if let Some(layout) = lock(&self.layouts)?.get(&record) {
+    /// Where `stream` of record `record` (its unnamed `$DATA` stream for `None`) is, from its
+    /// records (an attribute list's included).
+    fn layout(&self, record: u64, stream: Option<&Stream>) -> io::Result<Arc<Layout>> {
+        let key = (record, stream.cloned());
+        if let Some(layout) = lock(&self.layouts)?.get(&key) {
             return Ok(layout.clone());
         }
-        let layout = Arc::new(self.read_layout(record)?);
+        let layout = Arc::new(self.read_layout(record, stream)?);
         let mut layouts = lock(&self.layouts)?;
         if layouts.len() >= LAYOUT_CACHE {
             layouts.clear();
         }
-        layouts.insert(record, layout.clone());
+        layouts.insert(key, layout.clone());
         Ok(layout)
     }
 
-    fn read_layout(&self, record: u64) -> io::Result<Layout> {
+    fn read_layout(&self, record: u64, stream: Option<&Stream>) -> io::Result<Layout> {
         let records = self.records(record)?;
-        // the first piece of the unnamed $DATA stream: resident, or non-resident from VCN 0
-        let mut first = None;
-        for bytes in &records {
+        let (type_code, name) = stream.map_or((ATTR_DATA, None), |s| {
+            let (type_code, name) = s.attribute();
+            (type_code, Some(name))
+        });
+        // the first piece: resident, or non-resident from VCN 0
+        let starts = |a: &Attribute| match a.body {
+            AttributeBody::Resident { .. } => true,
+            AttributeBody::NonResident { start_vcn, .. } => start_vcn == 0,
+        };
+        // the pieces of the stream, in record order: every piece of a named stream; the unnamed
+        // stream's runs are read by ntfs_core, so its records are parsed only up to the one
+        // holding its first piece
+        let mut pieces = Vec::new();
+        for (at, bytes) in records.iter().enumerate() {
             let header = MftRecordHeader::parse(bytes).map_err(other)?;
             let attributes =
                 ntfs_core::parse_attributes(bytes, usize::from(header.first_attribute_offset))
                     .map_err(other)?;
-            for attribute in attributes {
-                if attribute.type_code != ATTR_DATA || attribute.name.is_some() {
-                    continue;
-                }
-                let starts = match attribute.body {
-                    AttributeBody::Resident { .. } => true,
-                    AttributeBody::NonResident { start_vcn, .. } => start_vcn == 0,
-                };
-                if starts {
-                    first = Some((bytes, attribute));
-                    break;
-                }
-            }
-            if first.is_some() {
+            pieces.extend(
+                attributes
+                    .into_iter()
+                    .filter(|a| {
+                        a.type_code == type_code
+                            && match (a.name.as_deref(), name) {
+                                (None, None) => true,
+                                (Some(a), Some(b)) => same_name(a, b),
+                                _ => false,
+                            }
+                    })
+                    .map(|a| (at, a)),
+            );
+            if stream.is_none() && pieces.iter().any(|(_, a)| starts(a)) {
                 break;
             }
         }
-        let Some((bytes, attribute)) = first else {
-            return Ok(Layout::Empty);
+        let first = pieces.iter().find(|(_, a)| starts(a));
+        let Some((at, attribute)) = first else {
+            return match stream {
+                Some(stream) if !pieces.is_empty() => Err(io::Error::other(format!(
+                    "the {stream} of record {record} is incomplete: it has no piece from VCN 0"
+                ))),
+                _ => Ok(Layout::Empty),
+            };
         };
+        let bytes = &records[*at];
         Ok(match attribute.body {
             AttributeBody::Resident { .. } => Layout::Resident(
                 attribute
@@ -678,17 +787,28 @@ impl Volume {
                 if attribute.flags & ATTR_ENCRYPTED != 0 {
                     Layout::Unreadable(real_size, "EFS-encrypted content")
                 } else if attribute.is_compressed() {
-                    if real_size > MAX_DECOMPRESSED {
+                    if matches!(stream, Some(Stream::IndexAllocation(_))) {
+                        Layout::Unreadable(real_size, "compressed index allocation")
+                    } else if real_size > MAX_DECOMPRESSED {
                         Layout::Unreadable(real_size, "compressed content too large to read")
                     } else {
                         Layout::Compressed {
+                            name: attribute.name.clone(),
                             size: real_size,
                             initialized: initialized_size.min(real_size),
                         }
                     }
                 } else {
+                    let runs = match stream {
+                        None => self.fs.runs_by_record(record, None).map_err(other)?,
+                        Some(stream) => {
+                            let pieces = pieces.iter().map(|(at, a)| (*at, a)).collect();
+                            let what = format!("the {stream} of record {record}");
+                            assemble(&records, pieces, &what)?.0
+                        }
+                    };
                     Layout::Runs {
-                        runs: self.fs.runs_by_record(record, None).map_err(other)?,
+                        runs,
                         size: real_size,
                         initialized: initialized_size.min(real_size),
                     }
@@ -725,6 +845,57 @@ impl Volume {
         records.insert(0, base);
         Ok(records)
     }
+}
+
+/// Whether two attribute names are the same name: NTFS compares them case-insensitively.
+fn same_name(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_uppercase)
+        .eq(b.chars().flat_map(char::to_uppercase))
+}
+
+/// The runs of a non-resident attribute stored in `pieces` (each in `records[at]`: the base
+/// record, or an extension record its `$ATTRIBUTE_LIST` names), put together in VCN order, and
+/// its first piece, which holds its sizes. `what` names the attribute in errors. A resident
+/// piece, or VCNs the pieces leave out, are errors.
+fn assemble<'a>(
+    records: &[Vec<u8>],
+    pieces: Vec<(usize, &'a Attribute)>,
+    what: &str,
+) -> io::Result<(Vec<Run>, &'a Attribute)> {
+    let mut pieces: Vec<(u64, u64, usize, &Attribute)> = pieces
+        .into_iter()
+        .map(|(at, a)| match a.body {
+            AttributeBody::NonResident {
+                start_vcn,
+                last_vcn,
+                ..
+            } => Ok((start_vcn, last_vcn, at, a)),
+            AttributeBody::Resident { .. } => Err(io::Error::other(format!("{what} is resident"))),
+        })
+        .collect::<io::Result<_>>()?;
+    pieces.sort_by_key(|(start, ..)| *start);
+    let Some(&(_, _, _, first)) = pieces.first() else {
+        return Err(io::Error::other(format!("{what} has no pieces")));
+    };
+    // an attribute without clusters is one piece whose last VCN is -1
+    if let [(0, u64::MAX, ..)] = pieces[..] {
+        return Ok((Vec::new(), first));
+    }
+    let mut runs = Vec::new();
+    let mut next = 0u64;
+    for &(start, last, at, attribute) in &pieces {
+        if start != next || last < start {
+            return Err(io::Error::other(format!(
+                "{what} is incomplete: a piece covers VCNs {start}-{last}, the next should start at {next}"
+            )));
+        }
+        runs.extend(ntfs_core::data::attribute_runlist(&records[at], attribute).map_err(other)?);
+        next = last
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("VCN overflows"))?;
+    }
+    Ok((runs, first))
 }
 
 /// Fill `out` with the stream bytes from `offset`, mapped through `runs`; sparse runs are zeros.
@@ -1219,7 +1390,7 @@ mod tests {
             );
         }
         // each kind of content is there
-        let layout = |path: &str| volume.layout(record_of(volume, path)).unwrap();
+        let layout = |path: &str| volume.layout(record_of(volume, path), None).unwrap();
         assert!(matches!(
             &*layout("C/Users/sample/Data/small.txt"),
             Layout::Resident(_)
@@ -1284,15 +1455,28 @@ mod tests {
         path: &Path,
         directory: &str,
     ) -> (u64, Vec<String>, u64, Vec<u8>) {
+        let names: Vec<String> = {
+            let image = Image::open(path).unwrap();
+            let volume = &image.volumes[0];
+            volume
+                .list(record_of(volume, directory))
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        };
+        let (record, extension, ext) =
+            with_extension_record(path, directory, ATTR_INDEX_ALLOCATION);
+        (record, names, extension, ext)
+    }
+
+    /// A copy of the fixture in which the first attribute of type `moved_type` of `path`'s record
+    /// is in an extension record, as [`directory_with_extension_record`] describes. Returns the
+    /// record, and the extension record's number and new bytes.
+    fn with_extension_record(path: &Path, target: &str, moved_type: u32) -> (u64, u64, Vec<u8>) {
         let image = Image::open(path).unwrap();
         let volume = &image.volumes[0];
-        let record = record_of(volume, directory);
-        let names: Vec<String> = volume
-            .list(record)
-            .unwrap()
-            .iter()
-            .map(|e| e.name.clone())
-            .collect();
+        let record = record_of(volume, target);
         let sector = usize::from(volume.fs.boot().bytes_per_sector);
         let base = volume.fs.read_record(record).unwrap();
         let header = MftRecordHeader::parse(&base).unwrap();
@@ -1300,8 +1484,8 @@ mod tests {
         let attributes = ntfs_core::parse_attributes(&base, first).unwrap();
         let moved = attributes
             .iter()
-            .find(|a| a.type_code == ATTR_INDEX_ALLOCATION)
-            .expect("the fixture directory has an $INDEX_ALLOCATION in its base record");
+            .find(|a| a.type_code == moved_type)
+            .expect("the fixture record has the attribute in its base record");
         let extension = (16..64)
             .find(|&n| {
                 volume.fs.read_record(n).is_ok_and(|bytes| {
@@ -1335,16 +1519,14 @@ mod tests {
                 .flat_map(|n| n.encode_utf16().flat_map(u16::to_le_bytes))
                 .collect();
             let length = (0x1A + name.len() + 7) & !7;
-            let (holder, start_vcn) = match a.body {
-                AttributeBody::NonResident { start_vcn, .. }
-                    if a.type_code == ATTR_INDEX_ALLOCATION =>
-                {
-                    (reference(extension, &old_extension), start_vcn)
-                }
-                AttributeBody::NonResident { start_vcn, .. } => {
-                    (reference(record, &base), start_vcn)
-                }
-                AttributeBody::Resident { .. } => (reference(record, &base), 0),
+            let start_vcn = match a.body {
+                AttributeBody::NonResident { start_vcn, .. } => start_vcn,
+                AttributeBody::Resident { .. } => 0,
+            };
+            let holder = if a.offset == moved.offset {
+                reference(extension, &old_extension)
+            } else {
+                reference(record, &base)
             };
             let mut entry = vec![0u8; length];
             entry[0..4].copy_from_slice(&a.type_code.to_le_bytes());
@@ -1370,7 +1552,7 @@ mod tests {
         // the base record: its attributes in type order, the list after $STANDARD_INFORMATION
         let mut body = Vec::new();
         for a in &attributes {
-            if a.type_code == ATTR_INDEX_ALLOCATION {
+            if a.offset == moved.offset {
                 continue;
             }
             body.extend_from_slice(&base[a.offset..a.offset + a.length as usize]);
@@ -1393,7 +1575,7 @@ mod tests {
         drop(image);
         patch_sample(path, base_at, &with_fixups(new_base, sector));
         patch_sample(path, ext_at, &with_fixups(ext.clone(), sector));
-        (record, names, extension, ext)
+        (record, extension, ext)
     }
 
     #[test]
@@ -1452,6 +1634,225 @@ mod tests {
             error.to_string().contains("has no $INDEX_ALLOCATION"),
             "{error}"
         );
+    }
+
+    /// Stream `stream` of record `record`, read through.
+    fn read_stream(image: &Arc<Image>, record: u64, stream: &Stream) -> Option<Vec<u8>> {
+        let mut reader = image.stream_reader(0, record, stream).unwrap()?;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes.len() as u64, reader.len());
+        Some(bytes)
+    }
+
+    fn i30() -> Stream {
+        Stream::IndexAllocation(DIRECTORY_INDEX.into())
+    }
+
+    /// The long names in the INDX records of a directory's `$I30` stream, which must be as they
+    /// are on disk: each sector ends with the update sequence number, not the bytes it replaced.
+    fn indx_names(volume: &Volume, stream: &[u8]) -> Vec<String> {
+        let boot = volume.fs.boot();
+        let (block, sector) = (
+            boot.index_record_size as usize,
+            usize::from(boot.bytes_per_sector),
+        );
+        assert!(stream.starts_with(b"INDX"));
+        assert_eq!(stream.len() % block, 0);
+        let mut names = Vec::new();
+        for record in stream.chunks_exact(block) {
+            if !record.starts_with(b"INDX") {
+                continue;
+            }
+            let usa = usize::from(u16::from_le_bytes([record[4], record[5]]));
+            for end in (sector..=block).step_by(sector) {
+                assert_eq!(record[end - 2..end], record[usa..usa + 2]);
+            }
+            let mut copy = record.to_vec();
+            let entries = ntfs_core::parse_index_buffer(&mut copy, block, sector).unwrap();
+            names.extend(entries.into_iter().filter_map(|e| {
+                e.file_name
+                    .filter(|n| n.namespace != NAMESPACE_DOS && n.name != ".")
+                    .map(|n| n.name)
+            }));
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn named_streams_are_read_apart_from_the_unnamed_stream() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let secure = record_of(volume, "$Secure");
+        let sds = read_stream(&image, secure, &Stream::Data("$SDS".into())).unwrap();
+        assert_eq!(sds.len(), 262_396);
+        assert_eq!(
+            sds,
+            volume
+                .fs
+                .read_data_by_record(secure, Some("$SDS"), sds.len() as u64)
+                .unwrap()
+        );
+        // the record's unnamed stream is still empty after its named stream was read
+        assert_eq!(image.file_reader(0, secure).unwrap().len(), 0);
+        assert_eq!(volume.stat(secure).unwrap().size, 0);
+        // a stream the record doesn't have
+        assert!(read_stream(&image, secure, &Stream::Data("$J".into())).is_none());
+        assert!(read_stream(&image, secure, &i30()).is_none());
+        let small = record_of(volume, "C/Users/sample/Data/small.txt");
+        assert!(read_stream(&image, small, &Stream::Data("$SDS".into())).is_none());
+        let mut content = Vec::new();
+        image
+            .file_reader(0, small)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"resident content\n");
+        // a directory whose index fits in its $INDEX_ROOT has no $INDEX_ALLOCATION
+        assert!(read_stream(&image, record_of(volume, "C"), &i30()).is_none());
+        assert_eq!(
+            Stream::Data("$J".into()).to_string(),
+            "$DATA:$J",
+            "as NTFS names it"
+        );
+    }
+
+    #[test]
+    fn a_directory_index_allocation_is_its_indx_records_as_on_disk() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        for record in [ROOT_RECORD, record_of(volume, "C/Users/sample/Data")] {
+            let stream = read_stream(&image, record, &i30()).unwrap();
+            let listed: Vec<String> = volume
+                .list(record)
+                .unwrap()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect();
+            assert_eq!(indx_names(volume, &stream), listed, "record {record}");
+            // reading the index leaves the directory as it was
+            assert!(volume.stat(record).unwrap().directory);
+        }
+    }
+
+    #[test]
+    fn a_directory_index_allocation_in_an_extension_record_reads_the_same() {
+        let (_dir, path) = sample();
+        let want = {
+            let image = Arc::new(Image::open(&path).unwrap());
+            let record = record_of(&image.volumes[0], "C/Users/sample/Data");
+            read_stream(&image, record, &i30()).unwrap()
+        };
+        let (record, names, _, _) = directory_with_extension_record(&path, "C/Users/sample/Data");
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        assert_eq!(volume.records(record).unwrap().len(), 2);
+        let got = read_stream(&image, record, &i30()).unwrap();
+        assert!(got == want, "the same bytes");
+        assert_eq!(indx_names(volume, &got), names);
+    }
+
+    #[test]
+    fn the_unnamed_stream_in_the_base_record_reads_past_a_malformed_extension_record() {
+        let (_dir, path) = sample();
+        let target = "C/Users/sample/Data/small.txt";
+        // its $FILE_NAME (0x30) moves to the extension record
+        let (record, extension, mut ext) = with_extension_record(&path, target, 0x30);
+        let (at, sector) = {
+            let image = Image::open(&path).unwrap();
+            let volume = &image.volumes[0];
+            assert_eq!(volume.records(record).unwrap().len(), 2);
+            (
+                record_offset(volume, extension),
+                usize::from(volume.fs.boot().bytes_per_sector),
+            )
+        };
+        // the extension record's attribute is too short to parse
+        let first = usize::from(MftRecordHeader::parse(&ext).unwrap().first_attribute_offset);
+        ext[first + 4..first + 8].copy_from_slice(&1u32.to_le_bytes());
+        patch_sample(&path, at, &with_fixups(ext, sector));
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        // the resident $DATA in the base record is found before the extension record is parsed
+        assert_eq!(volume.stat(record).unwrap().size, 17);
+        assert_eq!(volume.read(record, 0, 100).unwrap(), b"resident content\n");
+        // a named stream is looked for in every record, so the malformed one is an error
+        assert!(
+            image
+                .stream_reader(0, record, &Stream::Data("x".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_stream_name_matches_case_insensitively() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let secure = record_of(&image.volumes[0], "$Secure");
+        let want = read_stream(&image, secure, &Stream::Data("$SDS".into())).unwrap();
+        assert_eq!(
+            read_stream(&image, secure, &Stream::Data("$sds".into())).unwrap(),
+            want
+        );
+        let data = record_of(&image.volumes[0], "C/Users/sample/Data");
+        assert_eq!(
+            read_stream(&image, data, &Stream::IndexAllocation("$i30".into())),
+            read_stream(&image, data, &i30())
+        );
+        assert!(same_name("$Sds", "$sDS"));
+        assert!(!same_name("$SDS", "$SDH"));
+    }
+
+    #[test]
+    fn an_empty_stream_name_is_invalid_input() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let secure = record_of(&image.volumes[0], "$Secure");
+        for stream in [
+            Stream::Data(String::new()),
+            Stream::IndexAllocation(String::new()),
+        ] {
+            let error = image.stream_reader(0, secure, &stream).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{stream}");
+        }
+    }
+
+    #[test]
+    fn stream_pieces_are_put_together_in_vcn_order() {
+        let piece = |start_vcn, last_vcn| Attribute {
+            type_code: ATTR_DATA,
+            length: 0,
+            non_resident: true,
+            name: Some("$J".into()),
+            flags: 0,
+            attribute_id: 0,
+            offset: 0,
+            body: AttributeBody::NonResident {
+                start_vcn,
+                last_vcn,
+                runs_offset: 0,
+                compression_unit: 0,
+                allocated_size: 0,
+                real_size: 0,
+                initialized_size: 0,
+            },
+        };
+        // a stream without clusters: one piece, its last VCN -1
+        let empty = piece(0, u64::MAX);
+        let (runs, first) = assemble(&[], vec![(0, &empty)], "the stream").unwrap();
+        assert!(runs.is_empty());
+        assert_eq!(first, &empty);
+        // a gap, or no piece from VCN 0
+        let (a, b) = (piece(0, 3), piece(5, 9));
+        let record = vec![0u8; 8];
+        let error = assemble(&[record], vec![(0, &b), (0, &a)], "the stream").unwrap_err();
+        assert!(error.to_string().contains("is incomplete"), "{error}");
+        let error = assemble(&[], vec![(0, &b)], "the stream").unwrap_err();
+        assert!(error.to_string().contains("is incomplete"), "{error}");
     }
 
     #[test]

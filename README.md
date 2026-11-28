@@ -67,7 +67,9 @@ file.read_exact(&mut signature)?;
 
 The stream implements `Read + Seek`, retains the image while open, and has an independent
 position. Opening it does not load the file contents; reads use the existing NTFS
-resident, fragmented, sparse, and compressed-data handling.
+resident, fragmented, sparse, and compressed-data handling. `Image::stream_reader` opens a
+named stream of a record the same way, such as `$UsnJrnl:$J`, `$Secure:$SDS` or a directory's
+`$INDEX_ALLOCATION:$I30`.
 
 ## Read-only mounting
 

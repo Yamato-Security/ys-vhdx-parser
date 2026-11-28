@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `ys-vhdx-mount`: `image::Image::stream_reader` opens a named stream of a record for streaming
+  reads, chosen with `image::Stream`: a named `$DATA` stream such as `$Extend\$UsnJrnl:$J` or
+  `$Secure:$SDS`, or a directory's `$INDEX_ALLOCATION:$I30` as its INDX records are on disk,
+  without fixups applied. The name is matched case-insensitively, as NTFS does; an empty name
+  is an `InvalidInput` error. A stream split across extension records named by an
+  `$ATTRIBUTE_LIST` is read whole; sparse runs and the part past its initialized size read as
+  zeros, sparse runs without reading the disk. A record without the stream gives `None`. Only a file's
+  unnamed `$DATA` stream could be read, so Juntei's image staging had none of these.
+
 - `ys-vhdx-mount`: list every entry of a directory whose `$INDEX_ALLOCATION` is in MFT extension
   records named by its `$ATTRIBUTE_LIST`, in one or more pieces, as Windows stores the index of a
   large or often changed directory. Such directories listed only their `$INDEX_ROOT` entries,
