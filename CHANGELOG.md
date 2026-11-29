@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## 1.2.0 - 2026-11-29
+
+- Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.2.0. The VHDX reader itself is unchanged.
 
 - `ys-vhdx-mount`: list only the INDX blocks of a directory's `$INDEX_ALLOCATION` that its
   `$BITMAP:$I30` marks as in use. NTFS clears the bit of a freed block but leaves the block and
@@ -11,6 +13,8 @@
 - `ys-vhdx-mount`: `Volume::index_allocation_bitmap` returns a named index's block size and
   allocation bitmap, and `image::Stream` gains `IndexRoot` and `Bitmap`, so forensic readers can
   tell entries in freed blocks from live ones.
+- The CLA check no longer needs a signature record for the CLA recipients' own accounts,
+  @Shirofune-Security and @YamatoSecurity. Every other author still does.
 
 ## 1.1.0 - 2026-11-29
 
