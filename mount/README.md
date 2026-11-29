@@ -13,6 +13,9 @@ Hayabusa reuse the same read-only mounting implementation.
   sector sizes are powers of two from 512 through 4096 bytes; smaller supplied values
   retain the default of 512 bytes. Invalid geometry returns an error.
 - `image::Image::file_reader`: open a seekable, read-only stream without mounting or extracting a file.
+- `image::Image::stream_reader`: the same for a named stream of a record, chosen with
+  `image::Stream`: a named `$DATA` stream (`$UsnJrnl:$J`, `$Secure:$SDS`) or a directory's
+  `$INDEX_ALLOCATION:$I30`, its INDX records as on disk. `None` when the record has no such stream.
 - `image::Volume`: enumerate files, read standard-information timestamps and serve
   arbitrary-offset resident, fragmented, sparse and compressed content.
 - `image_mount::new_session`: construct a read-only FUSE session.
