@@ -1,6 +1,8 @@
 # Changes
 
-## Unreleased
+## 1.1.0 - 2026-11-29
+
+- Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.1.0. The VHDX reader itself is unchanged.
 
 - `ys-vhdx-mount`: `image::Image::stream_reader` opens a named stream of a record for streaming
   reads, chosen with `image::Stream`: a named `$DATA` stream such as `$Extend\$UsnJrnl:$J` or
@@ -33,6 +35,10 @@
   reads from any other container (any `Read + Seek + Send`), such as an E01 image, and
   `image_mount::mount_image` mounts an opened image. A disk that is a single NTFS volume
   without a partition table is one volume, as for VHDX. (Juntei #140)
+
+- `ys-vhdx-mount` is available under RPL-1.5 OR AGPL-3.0-only.
+- Contributions now need the [CLA](CLA.md), checked by the `cla/required` status (see
+  [CONTRIBUTING.md](CONTRIBUTING.md)). Refresh the lockfile's dependency versions.
 
 ## 1.0.0 - 2026-11-07
 
