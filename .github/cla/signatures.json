@@ -1,4 +1,19 @@
 {
   "schema_version": 1,
-  "agreements": []
+  "agreements": [
+    {
+      "record_id": "cla-1.1-tuttimann-20261129",
+      "cla_version": "1.1",
+      "cla_sha256": "43c962566f5a9204c32e4324b5fbd2e76a29ed898951cbbb2065fc89429b3147",
+      "github_user_ids": [
+        35948670
+      ],
+      "github_logins": {
+        "35948670": "tuttimann"
+      },
+      "verified_by_github_user_id": 43838376,
+      "verified_at": "2026-11-29T06:02:12Z",
+      "evidence_ref": "https://github.com/Yamato-Security/ys-vhdx-parser/pull/8#issuecomment-7235687456"
+    }
+  ]
 }
