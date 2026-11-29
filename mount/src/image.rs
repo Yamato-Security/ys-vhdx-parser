@@ -1843,6 +1843,75 @@ mod tests {
     }
 
     #[test]
+    fn an_allocated_index_block_without_an_indx_signature_is_an_error() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data");
+        let size = read_stream(&image, record, &i30()).unwrap().len() as u64;
+        // the directory's only index block is marked in use
+        assert_eq!(
+            volume
+                .index_allocation_bitmap(record, "$I30", size)
+                .unwrap(),
+            (4096, vec![1])
+        );
+        let Layout::Runs { runs, .. } = &*volume.layout(record, Some(&i30())).unwrap() else {
+            panic!("the index allocation is not in runs");
+        };
+        let offset = volume.start + runs[0].lcn.unwrap() * volume.cluster_size;
+        drop(image);
+        patch_sample(&path, offset, b"XXXX");
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let error = volume.list(record).unwrap_err();
+        assert!(
+            error.to_string().contains("allocated index block 0"),
+            "{error}"
+        );
+        // the raw stream still reads, damaged signature and all
+        assert!(
+            read_stream(&image, record, &i30())
+                .unwrap()
+                .starts_with(b"XXXX")
+        );
+    }
+
+    #[test]
+    fn a_bitmap_shorter_than_the_index_is_an_error() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data");
+        let size = read_stream(&image, record, &i30()).unwrap().len() as u64;
+        // empty the resident $BITMAP:$I30 by setting its value length (offset 0x10) to 0
+        let base = volume.fs.read_record(record).unwrap();
+        let first = MftRecordHeader::parse(&base)
+            .unwrap()
+            .first_attribute_offset;
+        let attrs = ntfs_core::parse_attributes(&base, first.into()).unwrap();
+        let attr = attrs.iter().find(|a| a.type_code == ATTR_BITMAP).unwrap();
+        let at = attr.offset + 0x10;
+        let sector = usize::from(volume.fs.boot().bytes_per_sector);
+        assert!(at % sector < sector - 6, "the field must not hold a fixup");
+        let offset = record_offset(volume, record) + at as u64;
+        drop(image);
+        patch_sample(&path, offset, &0u32.to_le_bytes());
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let error = volume
+            .index_allocation_bitmap(record, "$I30", size)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing or incomplete $BITMAP:$I30"),
+            "{error}"
+        );
+        assert!(volume.list(record).is_err());
+    }
+
+    #[test]
     fn a_directory_index_allocation_in_an_extension_record_reads_the_same() {
         let (_dir, path) = sample();
         let want = {

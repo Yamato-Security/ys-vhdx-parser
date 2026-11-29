@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- `ys-vhdx-mount`: list only the INDX blocks of a directory's `$INDEX_ALLOCATION` that its
+  `$BITMAP:$I30` marks as in use. NTFS clears the bit of a freed block but leaves the block and
+  its old entries on disk, so deleted files were listed, and staged by Juntei, as if they still
+  existed. The index block size now comes from the directory's `$INDEX_ROOT` instead of the boot
+  sector. A block marked in use without an `INDX` signature, or a bitmap shorter than the index,
+  is an error. `Image::stream_reader` still reads the whole raw stream, freed blocks included.
+- `ys-vhdx-mount`: `Volume::index_allocation_bitmap` returns a named index's block size and
+  allocation bitmap, and `image::Stream` gains `IndexRoot` and `Bitmap`, so forensic readers can
+  tell entries in freed blocks from live ones.
+
 ## 1.1.0 - 2026-11-29
 
 - Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.1.0. The VHDX reader itself is unchanged.
