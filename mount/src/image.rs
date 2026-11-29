@@ -42,6 +42,7 @@ const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_DATA: u32 = 0x80;
 const ATTR_INDEX_ROOT: u32 = 0x90;
 const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
+const ATTR_BITMAP: u32 = 0xB0;
 /// The name of a directory's file-name index.
 const DIRECTORY_INDEX: &str = "$I30";
 const RECORD_IN_USE: u16 = 0x0001;
@@ -207,6 +208,10 @@ pub enum Stream {
     /// on disk, without the update sequence fixups applied. A small index that fits in the
     /// record's `$INDEX_ROOT` has none.
     IndexAllocation(String),
+    /// Resident index root, including the on-disk index block size.
+    IndexRoot(String),
+    /// Allocation bitmap for a named NTFS index, one bit per index block.
+    Bitmap(String),
 }
 
 impl Stream {
@@ -215,6 +220,8 @@ impl Stream {
         match self {
             Stream::Data(name) => (ATTR_DATA, name),
             Stream::IndexAllocation(name) => (ATTR_INDEX_ALLOCATION, name),
+            Stream::IndexRoot(name) => (ATTR_INDEX_ROOT, name),
+            Stream::Bitmap(name) => (ATTR_BITMAP, name),
         }
     }
 }
@@ -225,6 +232,8 @@ impl std::fmt::Display for Stream {
         match self {
             Stream::Data(name) => write!(f, "$DATA:{name}"),
             Stream::IndexAllocation(name) => write!(f, "$INDEX_ALLOCATION:{name}"),
+            Stream::IndexRoot(name) => write!(f, "$INDEX_ROOT:{name}"),
+            Stream::Bitmap(name) => write!(f, "$BITMAP:{name}"),
         }
     }
 }
@@ -475,7 +484,7 @@ impl Volume {
     }
 
     /// The entries of directory `record`'s file-name index: those of its `$INDEX_ROOT` and, when
-    /// the root says the index is larger, those of every INDX record of its `$INDEX_ALLOCATION`.
+    /// the root says the index is larger, those of the INDX blocks marked allocated in its matching `$BITMAP`.
     ///
     /// The `$INDEX_ALLOCATION` of a large or often changed directory can be in other MFT records
     /// than its base record (extension records its `$ATTRIBUTE_LIST` names), in one or more pieces:
@@ -554,12 +563,19 @@ impl Volume {
             &mut data,
         )?;
         let boot = self.fs.boot();
-        let block = usize::try_from(boot.index_record_size).map_err(other)?;
-        if block == 0 {
-            return Err(io::Error::other("the boot sector's index record size is 0"));
-        }
-        for buffer in data.chunks_exact_mut(block) {
-            if buffer.starts_with(b"INDX") {
+        let name = root
+            .name
+            .as_deref()
+            .ok_or_else(|| io::Error::other("unnamed directory index"))?;
+        let (block_size, bitmap) = self.index_bitmap(record, name, size, content)?;
+        let block = block_size as usize;
+        for (number, buffer) in data.chunks_exact_mut(block).enumerate() {
+            if bitmap[number / 8] & (1 << (number % 8)) != 0 {
+                if !buffer.starts_with(b"INDX") {
+                    return Err(io::Error::other(format!(
+                        "allocated index block {number} of record {record} has no INDX signature"
+                    )));
+                }
                 let found = ntfs_core::parse_index_buffer(
                     buffer,
                     block,
@@ -570,6 +586,56 @@ impl Volume {
             }
         }
         Ok(entries)
+    }
+
+    /// Read the index block size and allocation bits for a named index allocation.
+    /// Bit zero (least significant) describes the first physical block in the stream.
+    ///
+    /// # Errors
+    /// If its root or bitmap is missing, truncated, or inconsistent with the stream length.
+    pub fn index_allocation_bitmap(
+        &self,
+        record: u64,
+        name: &str,
+        size: u64,
+    ) -> io::Result<(u32, Vec<u8>)> {
+        let root = self.read_stream(record, Some(&Stream::IndexRoot(name.into())), 0, 12)?;
+        self.index_bitmap(record, name, size, &root)
+    }
+
+    fn index_bitmap(
+        &self,
+        record: u64,
+        name: &str,
+        size: u64,
+        root: &[u8],
+    ) -> io::Result<(u32, Vec<u8>)> {
+        let bytes = root
+            .get(8..12)
+            .ok_or_else(|| io::Error::other("missing index block size"))?;
+        let block = u32::from_le_bytes(bytes.try_into().map_err(other)?);
+        if block < 512 || !block.is_power_of_two() || !size.is_multiple_of(u64::from(block)) {
+            return Err(io::Error::other(format!(
+                "invalid block size {block} for index of {size} bytes"
+            )));
+        }
+        let needed = (size / u64::from(block)).div_ceil(8);
+        // Bound allocations even if a damaged index advertises an enormous logical length.
+        if needed > 8 * 1024 * 1024 {
+            return Err(io::Error::other("index bitmap exceeds the supported size"));
+        }
+        let bitmap = self.read_stream(
+            record,
+            Some(&Stream::Bitmap(name.into())),
+            0,
+            needed as usize,
+        )?;
+        if bitmap.len() as u64 != needed {
+            return Err(io::Error::other(format!(
+                "missing or incomplete $BITMAP:{name} for record {record}"
+            )));
+        }
+        Ok((block, bitmap))
     }
 
     /// The entry of directory `record` named `name` exactly.
@@ -787,8 +853,8 @@ impl Volume {
                 if attribute.flags & ATTR_ENCRYPTED != 0 {
                     Layout::Unreadable(real_size, "EFS-encrypted content")
                 } else if attribute.is_compressed() {
-                    if matches!(stream, Some(Stream::IndexAllocation(_))) {
-                        Layout::Unreadable(real_size, "compressed index allocation")
+                    if matches!(stream, Some(s) if !matches!(s, Stream::Data(_))) {
+                        Layout::Unreadable(real_size, "compressed index attribute")
                     } else if real_size > MAX_DECOMPRESSED {
                         Layout::Unreadable(real_size, "compressed content too large to read")
                     } else {
@@ -1737,6 +1803,112 @@ mod tests {
             // reading the index leaves the directory as it was
             assert!(volume.stat(record).unwrap().directory);
         }
+    }
+
+    #[test]
+    fn freed_index_blocks_stay_readable_but_are_excluded_from_listing() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data");
+        let stream = read_stream(&image, record, &i30()).unwrap();
+        let size = stream.len() as u64;
+        assert_eq!(
+            volume
+                .index_allocation_bitmap(record, "$I30", size)
+                .unwrap(),
+            (4096, vec![1])
+        );
+        let base = volume.fs.read_record(record).unwrap();
+        let first = MftRecordHeader::parse(&base)
+            .unwrap()
+            .first_attribute_offset;
+        let attrs = ntfs_core::parse_attributes(&base, first.into()).unwrap();
+        let attr = attrs.iter().find(|a| a.type_code == ATTR_BITMAP).unwrap();
+        let bytes = attr.resident_content(&base).unwrap();
+        let offset = record_offset(volume, record)
+            + (bytes.as_ptr() as usize - base.as_ptr() as usize) as u64;
+        drop(image);
+        patch_sample(&path, offset, &[0]);
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        assert_eq!(
+            volume
+                .index_allocation_bitmap(record, "$I30", size)
+                .unwrap(),
+            (4096, vec![0])
+        );
+        assert!(volume.list(record).unwrap().is_empty());
+        assert_eq!(read_stream(&image, record, &i30()).unwrap(), stream);
+    }
+
+    #[test]
+    fn an_allocated_index_block_without_an_indx_signature_is_an_error() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data");
+        let size = read_stream(&image, record, &i30()).unwrap().len() as u64;
+        // the directory's only index block is marked in use
+        assert_eq!(
+            volume
+                .index_allocation_bitmap(record, "$I30", size)
+                .unwrap(),
+            (4096, vec![1])
+        );
+        let Layout::Runs { runs, .. } = &*volume.layout(record, Some(&i30())).unwrap() else {
+            panic!("the index allocation is not in runs");
+        };
+        let offset = volume.start + runs[0].lcn.unwrap() * volume.cluster_size;
+        drop(image);
+        patch_sample(&path, offset, b"XXXX");
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let error = volume.list(record).unwrap_err();
+        assert!(
+            error.to_string().contains("allocated index block 0"),
+            "{error}"
+        );
+        // the raw stream still reads, damaged signature and all
+        assert!(
+            read_stream(&image, record, &i30())
+                .unwrap()
+                .starts_with(b"XXXX")
+        );
+    }
+
+    #[test]
+    fn a_bitmap_shorter_than_the_index_is_an_error() {
+        let (_dir, path) = sample();
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data");
+        let size = read_stream(&image, record, &i30()).unwrap().len() as u64;
+        // empty the resident $BITMAP:$I30 by setting its value length (offset 0x10) to 0
+        let base = volume.fs.read_record(record).unwrap();
+        let first = MftRecordHeader::parse(&base)
+            .unwrap()
+            .first_attribute_offset;
+        let attrs = ntfs_core::parse_attributes(&base, first.into()).unwrap();
+        let attr = attrs.iter().find(|a| a.type_code == ATTR_BITMAP).unwrap();
+        let at = attr.offset + 0x10;
+        let sector = usize::from(volume.fs.boot().bytes_per_sector);
+        assert!(at % sector < sector - 6, "the field must not hold a fixup");
+        let offset = record_offset(volume, record) + at as u64;
+        drop(image);
+        patch_sample(&path, offset, &0u32.to_le_bytes());
+        let image = Arc::new(Image::open(&path).unwrap());
+        let volume = &image.volumes[0];
+        let error = volume
+            .index_allocation_bitmap(record, "$I30", size)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("missing or incomplete $BITMAP:$I30"),
+            "{error}"
+        );
+        assert!(volume.list(record).is_err());
     }
 
     #[test]
