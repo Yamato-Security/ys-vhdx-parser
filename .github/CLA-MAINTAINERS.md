@@ -1,94 +1,21 @@
 # CLA review and recordkeeping
 
-This checklist implements the manual acceptance process in
-[CONTRIBUTING.md](../CONTRIBUTING.md). It does not establish that anyone has
-already signed. The [CLA action](cla/README.md) checks records in
-[signatures.json](cla/signatures.json) and publishes `cla/required`. It does not
-replace your first-time signature and authority review. A repository admin must
-configure that status as required before it blocks merges.
+CLA Assistant collects signatures for the [Yamato Security Contributor License Agreement, version 2.0](https://github.com/Yamato-Security/yamato-security.github.io/blob/468e7435ba6446d211feaacb2885efc12c8b69ae/CLA.md). It is linked to the whole Yamato-Security organization, and its signing page shows the text from the [organization CLA gist](https://gist.github.com/Shirofune-Security/3b88eda8200e0dafd2d04bb980d7ab88). A signature therefore counts in every organization repository, and nobody needs to register it in a file. CLA Assistant comments on each pull request and sets the `license/cla` status.
 
-## Before adoption
+## Before merging a contribution
 
-- Version 1.1 includes commercial licensing rights and the community-source
-  availability commitment in section 7. Review and honor both parts: accepted
-  community contributions stay publicly available free of charge under the
-  repository's applicable public licensing terms,
-  while the same code may also be sold and used in proprietary editions. Keep a
-  public release-history or source-archive copy when removing a contribution
-  from the active branch, unless publication is prohibited by law or court order.
-- Have counsel review [CLA.md](../CLA.md) and this signing process, including
-  enforceability for the contributors and jurisdictions involved.
-- Verify the recipients' legal names: Zachary Mathis and Shirofune Security
-  Co., Ltd. Each receives its own license; do not substitute a GitHub organization
-  name for a legal person or entity.
-- Review the Japanese governing-law and exclusive first-instance Tokyo District
-  Court jurisdiction clause, including its application to overseas contributors
-  and any mandatory-law limits. Confirm that the signing statement includes it.
-- Merge the agreed document into `main` before requesting signatures. Signers
-  link an immutable `CLA.md` commit on the default branch; a proposed copy in
-  a pull request is not an adopted agreement. Later legal changes require a
-  new version and fresh assent; preserve earlier acceptance records.
-- This is the repository's first CLA. Do not import signatures from Juntei or
-  another parser: each record must cover this repository and its exact CLA.
+1. Check that `license/cla` has passed. If an author accepted through a separate written agreement instead, check the signed copy and note on the pull request that the acceptance is on file, without personal details.
+2. For a signature made for a legal entity, find it in CLA Assistant's list of signatures. Check the rights holder, the signer's capacity and the covered accounts, and get any supporting authorization privately.
+3. Look for authors that the status does not cover, such as `Co-authored-by` trailers, patches posted in issues and code copied from other contributors. Make sure their rights holders have accepted the agreement.
+4. Review third-party material for its source, license and required notices, as CLA section 5 requires.
+5. Keep written acceptances, authorizations and consents in private records.
 
-## For each pull request
+## CLA Assistant settings
 
-1. Identify the PR author, commit authors and co-authors, patch-providing reviewers,
-   and the actual rights holders. Confirm who owns employee or contractor work
-   and whether an individual retains moral rights separately from the copyright.
-   A GitHub username, authorship field, bot commit, or DCO sign-off alone is not
-   proof of ownership or agreement. Automated dependency updates still require
-   review of the dependency's license.
-2. Verify that CLA acceptances cover the licensable rights in each contribution,
-   with any additional author consents required by section 5. Check that
-   the authenticated signer posted their own statement, used their legal name,
-   and named a full commit permalink to an adopted CLA version: `CLA.md` at a
-   commit that is on `main`, not a commit that exists only in a pull
-   request or another branch. If the signer represents an entity, verify their
-   authority and which people and submissions the acceptance covers. If someone
-   else retains moral rights, verify that person's required consent or
-   non-assertion undertaking; do not treat a company's signature as an exercise
-   of an individual's personal rights. A copied statement posted by somebody
-   else is not a signature.
-3. Archive the evidence outside contributor-editable PR content: the exact
-   signed text, signer account login and numeric GitHub user ID, comment ID and
-   permalink, UTC acceptance time, rights-holder and signatory names, capacity,
-   contributors covered for an entity, CLA version, repository commit SHA, and a
-   copy and SHA-256 digest of that version's `CLA.md`. Keep corporate authorization
-   and any separate moral-rights consents privately. Never merge a contributor-provided signature ledger as
-   proof that another person signed.
-4. Keep a retrievable, access-controlled backup. A public comment may be edited
-   or deleted; its URL alone is not an adequate archive. Retain the original
-   acceptance and any later correction separately. Record which PRs/commits and
-   contributors were reviewed, the reviewing maintainer, and the review date.
-5. Review all third-party notices and restrictions. The CLA covers only rights
-   that the signer can grant. Track imported code, fixtures, dependencies, and
-   other independently licensed content separately.
-6. Record on the PR that the necessary acceptances were verified, referencing
-   the public signature or a private record identifier without disclosing private
-   details. Add a verified entry to the default branch's
-   [signature registry](cla/signatures.json) through maintainer review. The bot
-   can then reuse it for later PRs; records proposed in the contributor's own PR
-   do not count. Only then may the contribution be merged. If authorship or
-   ownership changes before merge, repeat the affected checks.
+- Editing the gist creates a new CLA version, and CLA Assistant then asks contributors to sign again. Edit it only for a new version of the agreement, and update `CLA.md` and these documents with it.
+- Bots that commit, such as Dependabot, can go on CLA Assistant's allowlist. Don't allowlist human contributors.
+- `license/cla` blocks merging only if a repository administrator makes it a required status check for the protected branches.
 
-Use records only for contribution licensing, provenance, and related legal
-administration; restrict access to private identifying material.
+## Earlier records
 
-## Earlier contributions and proprietary editions
-
-Introducing the CLA does not relicense unsigned contributors' existing work.
-Before a paid, closed-source release, inventory the relevant code, documentation,
-assets, and dependencies and confirm that each is covered by an accepted CLA,
-ownership, or another sufficient license. Obtain missing permissions or omit or
-replace the affected material. Preserve notices and other obligations that still
-apply. Keep the accepted community contributions publicly available as promised
-in section 7; selling a proprietary edition does not satisfy that commitment by
-itself. The commitment covers the accepted community contribution, not every
-subsequent commercial modification. If transferring a Recipient's rights and
-position under the agreement, require the successor or assignee to honor this
-commitment. This CLA applies only to this repository. Acceptances for Juntei
-or another Yamato Security parser do not automatically cover this repository.
-
-The signed grant is irrevocable within its stated terms, but that does not cure
-an invalid signature or a signer who lacked the necessary rights or authority.
+The [previous repository-specific checklist](https://github.com/Yamato-Security/ys-vhdx-parser/blob/7d6ba875f245aa787f34d8132fd8451d72d57386/.github/CLA-MAINTAINERS.md), [previous terms](https://github.com/Yamato-Security/ys-vhdx-parser/blob/7d6ba875f245aa787f34d8132fd8451d72d57386/CLA.md) and [historical local records](cla/signatures.json) remain available for checking earlier grants.

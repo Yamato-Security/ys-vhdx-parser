@@ -122,11 +122,9 @@ Juntei also tests its CLI, automatic parsing and interrupt cleanup against this 
 
 ## Contributing
 
-Contributions require this repository's [Contributor License Agreement](CLA.md).
+Contributions require the Yamato Security [Contributor License Agreement](CLA.md).
 It permits **Zachary Mathis** and **Shirofune Security Co., Ltd.** to use and
 sell covered contributions in proprietary editions, while accepted contributions
 also remain available in the free, open-source community edition.
-Read [how to sign](CONTRIBUTING.md#how-to-sign). The `cla/required` check uses
-the [maintainer-verified signer registry](.github/cla/signatures.json); first-time
-signatures require verification and registration.
+Read [how to sign](CONTRIBUTING.md#how-to-sign) it through CLA Assistant.
 
