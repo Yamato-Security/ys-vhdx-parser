@@ -1,5 +1,23 @@
 # Changes
 
+## 1.3.0 - 2026-12-09
+
+- Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.3.0. The VHDX reader itself is unchanged.
+
+- `ys-vhdx-mount`: `Image::problems` now lists the partitions the reader can't open:
+  BitLocker-encrypted volumes, including BitLocker To Go volumes with a FAT discovery header,
+  ReFS volumes, and partitions whose boot sector can't be read, with the read error. Each is
+  named by its byte offset. These partitions were passed over silently, so a disk with an
+  encrypted system volume and an NTFS recovery partition opened as if the recovery partition
+  were its only Windows volume. Readable NTFS volumes on the same disk still open.
+- `ys-vhdx-mount`: a disk with no readable NTFS volume gives an error that names those
+  partitions instead of "no NTFS volume found".
+- `ys-vhdx-mount`: a BitLocker, BitLocker To Go or ReFS volume without a partition table is no
+  longer read as an MBR. Its boot sector also ends in `55 AA`.
+- `ys-vhdx-mount`: update `ntfs-core` to 0.10.0, `fuser` to 0.19.0, `ctrlc` to 3.5.4 and the
+  test dependency `sha2` to 0.11.3, and refresh the lockfile. With fuser 0.19, unmounting as root
+  is lazy, as it already was for other users.
+
 ## 1.2.0 - 2026-11-29
 
 - Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.2.0. The VHDX reader itself is unchanged.

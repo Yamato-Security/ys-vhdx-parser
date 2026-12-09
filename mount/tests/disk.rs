@@ -20,7 +20,7 @@
 //! single volume without one, read as the VHDX itself is.
 
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use ys_vhdx_mount::image::{Image, ROOT_RECORD, Volume};
 
@@ -96,6 +96,157 @@ fn a_disk_without_ntfs_is_refused() {
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "no NTFS volume found");
+}
+
+/// A disk image with an MBR whose partitions start at the given sectors, each holding a boot
+/// sector with the given OEM ID.
+fn mbr_disk(partitions: &[(u32, &[u8; 8])]) -> Vec<u8> {
+    let mut disk = vec![0_u8; 1 << 20];
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    for (i, (lba, oem)) in partitions.iter().enumerate() {
+        let entry = &mut disk[446 + 16 * i..446 + 16 * (i + 1)];
+        entry[4] = 0x07;
+        entry[8..12].copy_from_slice(&lba.to_le_bytes());
+        entry[12..16].copy_from_slice(&256_u32.to_le_bytes());
+        let boot = *lba as usize * 512;
+        disk[boot + 3..boot + 11].copy_from_slice(*oem);
+        disk[boot + 510..boot + 512].copy_from_slice(&[0x55, 0xAA]);
+    }
+    disk
+}
+
+#[test]
+fn a_disk_with_only_bitlocker_or_refs_volumes_names_them() {
+    let disk = mbr_disk(&[(128, b"-FVE-FS-"), (512, b"ReFS\0\0\0\0")]);
+    let error = Image::from_disk(Box::new(Cursor::new(disk)), 1 << 20, 512)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "partition at byte 65536: BitLocker-encrypted volume, which can't be read without \
+         decrypting it; partition at byte 262144: ReFS volume, which this reader doesn't support"
+    );
+}
+
+#[test]
+fn a_bitlocker_volume_without_a_partition_table_is_not_read_as_an_mbr() {
+    // A BitLocker boot sector also ends in 55 AA. Its boot code must not be taken for
+    // partition entries.
+    let mut volume = vec![0_u8; 1 << 20];
+    volume[3..11].copy_from_slice(b"-FVE-FS-");
+    volume[446..510].fill(0x07);
+    volume[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let error = Image::from_disk(Box::new(Cursor::new(volume)), 1 << 20, 512)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "partition at byte 0: BitLocker-encrypted volume, which can't be read without \
+         decrypting it"
+    );
+}
+
+// BitLocker To Go discovery header, from the libbde on-disk format specification.
+// The same OEM ID and FAT32 marker also occur on ordinary, unencrypted media.
+fn discovery_boot_sector() -> [u8; 512] {
+    let mut boot = [0; 512];
+    boot[3..11].copy_from_slice(b"MSWIN4.1");
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[424..440].copy_from_slice(&[
+        0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0,
+        0x01,
+    ]);
+    boot[510..512].copy_from_slice(&[0x55, 0xaa]);
+    boot
+}
+
+#[test]
+fn bitlocker_to_go_is_recognized_with_and_without_a_partition_table() {
+    let mut boot = discovery_boot_sector();
+    boot[446..510].fill(0x07); // Boot code on a standalone volume is not an MBR.
+    let mut disk = mbr_disk(&[(128, b"MSWIN4.1")]);
+    let offset = 128 * 512;
+    disk[offset..offset + 512].copy_from_slice(&boot);
+    for (bytes, start) in [(boot.to_vec(), 0), (disk, offset)] {
+        let len = bytes.len() as u64;
+        let error = Image::from_disk(Box::new(Cursor::new(bytes)), len, 512)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("partition at byte {start}: BitLocker To Go")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_fat_oem_or_a_guid_alone_is_not_bitlocker_to_go() {
+    for damage_oem in [false, true] {
+        let mut boot = discovery_boot_sector();
+        if damage_oem {
+            boot[3..11].copy_from_slice(b"MSDOS5.0");
+        } else {
+            boot[439] ^= 1;
+        }
+        let mut disk = mbr_disk(&[(128, b"MSWIN4.1")]);
+        disk[65536..65536 + 512].copy_from_slice(&boot);
+        let error = Image::from_disk(Box::new(Cursor::new(disk)), 1 << 20, 512)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "no NTFS volume found");
+    }
+}
+
+struct BadSector {
+    disk: Cursor<Vec<u8>>,
+    start: u64,
+}
+
+impl Seek for BadSector {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.disk.seek(pos)
+    }
+}
+
+impl Read for BadSector {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pos = self.disk.position();
+        if pos < self.start + 512 && pos.saturating_add(buf.len() as u64) > self.start {
+            return Err(io::Error::other("fixture sector CRC error"));
+        }
+        self.disk.read(buf)
+    }
+}
+
+#[test]
+fn an_unreadable_partition_is_reported_and_the_next_ntfs_volume_still_opens() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut disk = Vec::new();
+    vhdx::VhdxReader::open(&sample(directory.path()))
+        .unwrap()
+        .read_to_end(&mut disk)
+        .unwrap();
+    // Move the sample's NTFS entry to slot two. Slot one describes an unreadable sector
+    // in the gap before the NTFS volume.
+    disk.copy_within(446..462, 462);
+    disk[446 + 8..446 + 12].copy_from_slice(&16u32.to_le_bytes());
+    disk[446 + 12..462].copy_from_slice(&1u32.to_le_bytes());
+    let size = disk.len() as u64;
+    let reader = BadSector {
+        disk: Cursor::new(disk),
+        start: 8192,
+    };
+    let image = Image::from_disk(Box::new(reader), size, 512).unwrap();
+    assert_eq!(image.volumes.len(), 1);
+    assert_eq!(image.problems.len(), 1);
+    assert!(image.problems[0].contains("partition at byte 8192"));
+    assert!(image.problems[0].contains("fixture sector CRC error"));
+    assert_eq!(
+        read_file(&image.volumes[0], "C/Users/sample/Data/small.txt"),
+        b"resident content\n"
+    );
 }
 
 #[test]
