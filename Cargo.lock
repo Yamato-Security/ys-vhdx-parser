@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "ys-vhdx-mount"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "ctrlc",
  "flate2",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "ys-vhdx-parser"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "forensic-testgate",
  "forensic-vfs",

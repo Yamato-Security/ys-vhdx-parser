@@ -3,7 +3,7 @@
 Yamato Security's VHDX reader and read-only NTFS/FUSE mounting libraries, used by
 [Juntei](https://github.com/Yamato-Security/juntei).
 
-Both crates are version 1.2.0 and use Rust edition 2024. Building the workspace
+Both crates are version 1.3.0 and use Rust edition 2024. Building the workspace
 requires Rust 1.88 or newer.
 
 | Crate | Rust library | Purpose | License |
