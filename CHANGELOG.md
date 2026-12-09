@@ -7,7 +7,9 @@
   encrypted system volume and an NTFS recovery partition opened as if the recovery partition
   were its only Windows volume. A disk with no readable NTFS volume now gives an error that names
   them instead of "no NTFS volume found". A BitLocker or ReFS volume without a partition table
-  is no longer read as an MBR.
+  is no longer read as an MBR. This includes BitLocker To Go volumes with a FAT discovery
+  header. An unreadable partition boot sector is reported with its byte offset and read error,
+  and other readable NTFS volumes remain accessible.
 
 ## 1.2.0 - 2026-11-29
 

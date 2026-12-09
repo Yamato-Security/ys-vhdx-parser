@@ -127,8 +127,7 @@ pub struct Image {
     pub size: u64,
     pub volumes: Vec<Volume>,
     /// Partitions whose volume can't be read stay visible even when another volume opens:
-    /// unreadable NTFS volumes, and BitLocker-encrypted or ReFS volumes, which this reader
-    /// can't open.
+    /// unreadable boot sectors, damaged NTFS volumes, BitLocker (including To Go), and ReFS.
     pub problems: Vec<String>,
 }
 
@@ -173,7 +172,7 @@ impl Image {
                         Err(e) => problems.push(format!("volume {ntfs} at byte {start}: {e}")),
                     }
                 }
-                Partition::Unsupported { start, why } => {
+                Partition::Problem { start, why } => {
                     problems.push(format!("partition at byte {start}: {why}"));
                 }
             }
@@ -1022,22 +1021,38 @@ fn read_runs<R: Read + Seek>(
 enum Partition {
     /// An NTFS volume of `len` bytes from byte `start`.
     Ntfs { start: u64, len: u64 },
-    /// A volume this reader can't open, and why. Reported, so that a disk whose system volume
-    /// is encrypted doesn't pass for one whose only Windows volume is its recovery partition.
-    Unsupported { start: u64, why: &'static str },
+    /// A partition that could not be identified or opened.
+    Problem { start: u64, why: String },
 }
 
-/// Why the volume whose boot sector has OEM ID `oem` can't be read, if it is a BitLocker or
-/// ReFS volume. Other file systems, such as an EFI system partition's FAT, aren't Windows
-/// volumes and are passed over silently.
-fn unsupported_volume(oem: &[u8]) -> Option<&'static str> {
-    match oem {
-        b"-FVE-FS-" => {
-            Some("BitLocker-encrypted volume, which can't be read without decrypting it")
+/// Read only the first 512 bytes, even on disks with larger logical sectors.
+fn read_boot_sector<R: Read + Seek>(reader: &mut R, start: u64) -> io::Result<[u8; 512]> {
+    let mut boot = [0; 512];
+    reader.seek(SeekFrom::Start(start))?;
+    reader.read_exact(&mut boot)?;
+    Ok(boot)
+}
+
+fn classify(boot: &[u8; 512], start: u64, len: u64) -> Option<Partition> {
+    // BitLocker To Go uses a FAT discovery volume. The identifier at byte 424 is
+    // 4967d63b-2e29-4ad8-8399-f6a339e3d001 in Windows GUID byte order.
+    const TO_GO_ID: [u8; 16] = [
+        0x3b, 0xd6, 0x67, 0x49, 0x29, 0x2e, 0xd8, 0x4a, 0x83, 0x99, 0xf6, 0xa3, 0x39, 0xe3, 0xd0,
+        0x01,
+    ];
+    let why = match &boot[3..11] {
+        b"NTFS    " => return Some(Partition::Ntfs { start, len }),
+        b"-FVE-FS-" => "BitLocker-encrypted volume, which can't be read without decrypting it",
+        b"MSWIN4.1" if boot[424..440] == TO_GO_ID => {
+            "BitLocker To Go volume, which can't be read without decrypting it"
         }
-        b"ReFS\0\0\0\0" => Some("ReFS volume, which this reader doesn't support"),
-        _ => None,
-    }
+        b"ReFS\0\0\0\0" => "ReFS volume, which this reader doesn't support",
+        _ => return None,
+    };
+    Some(Partition::Problem {
+        start,
+        why: why.into(),
+    })
 }
 
 /// The Windows volumes of a disk, in disk order: the partitions of its MBR (extended partitions
@@ -1045,17 +1060,15 @@ fn unsupported_volume(oem: &[u8]) -> Option<&'static str> {
 /// is one volume.
 fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>> {
     let mut reader = Window::new(disk.clone(), 0, size);
-    let first = read_at(&mut reader, 0, 512)?;
-    let classify = |oem: &[u8], start: u64, len: u64| {
-        if oem == b"NTFS    " {
-            Some(Partition::Ntfs { start, len })
-        } else {
-            unsupported_volume(oem).map(|why| Partition::Unsupported { start, why })
-        }
-    };
+    let first = read_boot_sector(&mut reader, 0).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("could not read boot sector at byte 0: {e}"),
+        )
+    })?;
     // A volume without a partition table. Its boot sector also ends in 55 AA, so it must not
     // be read as an MBR.
-    if let Some(volume) = classify(&first[3..11], 0, size) {
+    if let Some(volume) = classify(&first, 0, size) {
         return Ok(vec![volume]);
     }
     let mut candidates = Vec::new();
@@ -1079,9 +1092,12 @@ fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>>
         .into_iter()
         .filter(|&(start, len)| len > 0 && start < size)
         .map(|(start, len)| (start, len.min(size - start)))
-        .filter_map(|(start, len)| {
-            let oem = read_at(&mut reader, start + 3, 8).ok()?;
-            classify(&oem, start, len)
+        .filter_map(|(start, len)| match read_boot_sector(&mut reader, start) {
+            Ok(boot) => classify(&boot, start, len),
+            Err(e) => Some(Partition::Problem {
+                start,
+                why: format!("could not read boot sector: {e}"),
+            }),
         })
         .collect())
 }
