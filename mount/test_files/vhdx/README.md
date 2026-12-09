@@ -9,3 +9,11 @@ plus Juntei's existing public Prefetch, Task Scheduler EVTX and Windows Server 2
 The original fixture provenance is retained in Juntei's corresponding `test_files` directories.
 It contains no private CTF evidence. The mounting tests compare all file contents to their known
 SHA-256 values and modify only new temporary copies when testing corruption.
+
+## Native 4 KiB-sector NTFS fixture
+
+`ntfs-4kn.dd.gz` contains a synthetic 16 MiB volume formatted by ntfs-3g
+(`mkntfs -F -Q -s 4096 -c 4096`). Its root contains `marker.txt` and
+`entry-00.txt` through `entry-63.txt`, created with `ntfscp`. Each contains
+`Kumade review marker` followed by LF. The directory grows into an allocated
+INDX stream. Sleuth Kit and ntfs-3g read the marker independently.

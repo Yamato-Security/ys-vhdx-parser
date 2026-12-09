@@ -333,3 +333,56 @@ fn independent_readers_keep_the_image_alive_and_are_sendable() {
     assert_eq!(data, b"resident content\n");
     assert_eq!(worker.join().unwrap(), data);
 }
+
+#[test]
+fn native_4kn_records_and_directory_indexes_use_the_ntfs_fixup_stride() {
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("../test_files/vhdx/ntfs-4kn.dd.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let len = bytes.len() as u64;
+    let short = len - 8192;
+    let truncated = Image::from_disk(Box::new(Cursor::new(bytes.clone())), short, 4096).unwrap();
+    assert!(
+        truncated
+            .problems
+            .iter()
+            .any(|p| p.contains("NTFS declares"))
+    );
+    let image = Image::from_disk(Box::new(Cursor::new(bytes)), len, 4096).unwrap();
+    assert!(image.problems.is_empty(), "{:?}", image.problems);
+    let volume = &image.volumes[0];
+    assert_eq!(volume.bytes_per_sector(), 4096);
+    let entries = volume.list(ROOT_RECORD).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.name.starts_with("entry-"))
+            .count(),
+        64
+    );
+    assert_eq!(read_file(volume, "entry-63.txt"), b"Kumade review marker\n");
+}
+
+#[test]
+fn partitions_partly_or_entirely_beyond_the_image_are_reported() {
+    let mut bytes = mbr_disk(&[(128, b"MSDOS5.0"), (512, b"MSDOS5.0")]);
+    bytes.truncate(129 * 512);
+    let len = bytes.len() as u64;
+    let error = Image::from_disk(Box::new(Cursor::new(bytes)), len, 512)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains(
+            "partition at byte 65536: partition table declares 131072 bytes, but only 512"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "partition at byte 262144: partition table declares 131072 bytes, but only 0"
+        ),
+        "{error}"
+    );
+}

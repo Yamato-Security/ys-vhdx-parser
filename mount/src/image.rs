@@ -43,6 +43,8 @@ const ATTR_DATA: u32 = 0x80;
 const ATTR_INDEX_ROOT: u32 = 0x90;
 const ATTR_INDEX_ALLOCATION: u32 = 0xA0;
 const ATTR_BITMAP: u32 = 0xB0;
+const ATTR_REPARSE_POINT: u32 = 0xC0;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 /// The name of a directory's file-name index.
 const DIRECTORY_INDEX: &str = "$I30";
 const RECORD_IN_USE: u16 = 0x0001;
@@ -168,7 +170,17 @@ impl Image {
                 Partition::Ntfs { start, len } => {
                     ntfs += 1;
                     match Volume::open(disk.clone(), start, len) {
-                        Ok(volume) => volumes.push(volume),
+                        Ok(volume) => {
+                            // A raw NTFS volume can have no partition table to check.
+                            if start == 0 && len == size {
+                                let boot = volume.fs.boot();
+                                if boot.total_sectors > size / u64::from(boot.bytes_per_sector) {
+                                    problems.push(format!("volume {ntfs} at byte 0: NTFS declares {} sectors of {} bytes, but the image contains only {size} bytes",
+                                        boot.total_sectors, boot.bytes_per_sector));
+                                }
+                            }
+                            volumes.push(volume);
+                        }
                         Err(e) => problems.push(format!("volume {ntfs} at byte {start}: {e}")),
                     }
                 }
@@ -377,6 +389,8 @@ pub struct Entry {
 #[derive(Clone, Copy, Debug)]
 pub struct Stat {
     pub directory: bool,
+    /// The record has a reparse attribute or the standard-information reparse flag.
+    pub reparse_point: bool,
     /// The size of a file's unnamed `$DATA` stream; 0 for a directory.
     pub size: u64,
     /// `$STANDARD_INFORMATION` times.
@@ -448,6 +462,11 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// Logical sector size recorded in the NTFS boot sector.
+    pub fn bytes_per_sector(&self) -> u16 {
+        self.fs.boot().bytes_per_sector
+    }
+
     fn open(disk: Disk, start: u64, len: u64) -> io::Result<Volume> {
         let fs = NtfsFs::open(Window::new(disk.clone(), start, len)).map_err(other)?;
         let cluster_size = fs.boot().cluster_size();
@@ -570,7 +589,6 @@ impl Volume {
             0,
             &mut data,
         )?;
-        let boot = self.fs.boot();
         let name = root
             .name
             .as_deref()
@@ -584,12 +602,8 @@ impl Volume {
                         "allocated index block {number} of record {record} has no INDX signature"
                     )));
                 }
-                let found = ntfs_core::parse_index_buffer(
-                    buffer,
-                    block,
-                    usize::from(boot.bytes_per_sector),
-                )
-                .map_err(other)?;
+                let found = ntfs_core::parse_index_buffer(buffer, block, ntfs_core::FIXUP_STRIDE)
+                    .map_err(other)?;
                 entries.extend(found.into_iter().filter(|e| e.file_name.is_some()));
             }
         }
@@ -685,6 +699,10 @@ impl Volume {
         };
         Ok(Stat {
             directory,
+            reparse_point: attributes.iter().any(|a| a.type_code == ATTR_REPARSE_POINT)
+                || times
+                    .as_ref()
+                    .is_some_and(|info| info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0),
             size,
             created: times.as_ref().map_or(zero, |t| t.created),
             modified: times.as_ref().map_or(zero, |t| t.modified),
@@ -1071,15 +1089,16 @@ fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>>
     if let Some(volume) = classify(&first, 0, size) {
         return Ok(vec![volume]);
     }
+    let mut found = Vec::new();
     let mut candidates = Vec::new();
     if first.get(510..512) == Some(&[0x55, 0xAA]) {
         let entries = mbr_entries(&first);
         if entries.iter().any(|e| e.0 == 0xEE) {
-            candidates.extend(gpt_partitions(&mut reader, sector)?);
+            candidates.extend(gpt_partitions(&mut reader, sector, &mut found)?);
         } else {
             for &(kind, lba, sectors) in &entries {
                 if matches!(kind, 0x05 | 0x0F | 0x85) {
-                    candidates.extend(extended_partitions(&mut reader, lba, sector)?);
+                    candidates.extend(extended_partitions(&mut reader, lba, sector, &mut found)?);
                 } else if kind != 0 {
                     let start = sector_bytes(lba, sector)?;
                     let len = sector_bytes(sectors, sector)?;
@@ -1088,18 +1107,29 @@ fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>>
             }
         }
     }
-    Ok(candidates
-        .into_iter()
-        .filter(|&(start, len)| len > 0 && start < size)
-        .map(|(start, len)| (start, len.min(size - start)))
-        .filter_map(|(start, len)| match read_boot_sector(&mut reader, start) {
-            Ok(boot) => classify(&boot, start, len),
-            Err(e) => Some(Partition::Problem {
+    for (start, declared) in candidates {
+        if declared == 0 {
+            continue;
+        }
+        let available = declared.min(size.saturating_sub(start));
+        if available < declared {
+            found.push(Partition::Problem {
+                start,
+                why: format!("partition table declares {declared} bytes, but only {available} bytes are present in the image"),
+            });
+            if available < 512 {
+                continue;
+            }
+        }
+        match read_boot_sector(&mut reader, start) {
+            Ok(boot) => found.extend(classify(&boot, start, available)),
+            Err(e) => found.push(Partition::Problem {
                 start,
                 why: format!("could not read boot sector: {e}"),
             }),
-        })
-        .collect())
+        }
+    }
+    Ok(found)
 }
 
 /// The four primary entries of an MBR: (type, first LBA, sectors).
@@ -1128,6 +1158,7 @@ fn extended_partitions<R: Read + Seek>(
     reader: &mut R,
     base: u64,
     sector: u64,
+    problems: &mut Vec<Partition>,
 ) -> io::Result<Vec<(u64, u64)>> {
     let mut out = Vec::new();
     let mut ebr = base;
@@ -1140,8 +1171,15 @@ fn extended_partitions<R: Read + Seek>(
             ));
         }
         let offset = sector_bytes(ebr, sector)?;
-        let Ok(bytes) = read_at(reader, offset, 512) else {
-            return Ok(out);
+        let bytes = match read_at(reader, offset, 512) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                problems.push(Partition::Problem {
+                    start: offset,
+                    why: format!("cannot read extended partition table: {e}"),
+                });
+                return Ok(out);
+            }
         };
         if bytes.get(510..512) != Some(&[0x55, 0xAA]) {
             return Ok(out);
@@ -1172,7 +1210,11 @@ fn extended_partitions<R: Read + Seek>(
 }
 
 /// The partitions of a GPT: (start, length) in bytes.
-fn gpt_partitions<R: Read + Seek>(reader: &mut R, sector: u64) -> io::Result<Vec<(u64, u64)>> {
+fn gpt_partitions<R: Read + Seek>(
+    reader: &mut R,
+    sector: u64,
+    problems: &mut Vec<Partition>,
+) -> io::Result<Vec<(u64, u64)>> {
     let header = read_at(reader, sector, 92)?;
     if header.get(..8) != Some(b"EFI PART") {
         return Ok(Vec::new());
@@ -1194,8 +1236,15 @@ fn gpt_partitions<R: Read + Seek>(reader: &mut R, sector: u64) -> io::Result<Vec
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "GPT entry offset overflows")
             })?;
-        let Ok(entry) = read_at(reader, offset, 128) else {
-            break;
+        let entry = match read_at(reader, offset, 128) {
+            Ok(entry) => entry,
+            Err(e) => {
+                problems.push(Partition::Problem {
+                    start: offset,
+                    why: format!("cannot read GPT entry {i}: {e}"),
+                });
+                break;
+            }
         };
         if entry[..16].iter().all(|&b| b == 0) {
             continue;
@@ -1402,12 +1451,43 @@ mod tests {
     #[test]
     fn gpt_offsets_and_lengths_do_not_wrap() {
         assert_eq!(
-            gpt_partitions(&mut gpt(2, 3, 4), 512).unwrap(),
+            gpt_partitions(&mut gpt(2, 3, 4), 512, &mut Vec::new()).unwrap(),
             [(1536, 1024)]
         );
-        assert!(gpt_partitions(&mut gpt(u64::MAX, 3, 4), 512).is_err());
-        assert!(gpt_partitions(&mut gpt(2, u64::MAX, u64::MAX), 512).is_err());
-        assert!(gpt_partitions(&mut gpt(2, 0, u64::MAX), 512).is_err());
+        assert!(gpt_partitions(&mut gpt(u64::MAX, 3, 4), 512, &mut Vec::new()).is_err());
+        assert!(gpt_partitions(&mut gpt(2, u64::MAX, u64::MAX), 512, &mut Vec::new()).is_err());
+        assert!(gpt_partitions(&mut gpt(2, 0, u64::MAX), 512, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn unreadable_partition_table_entries_preserve_earlier_candidates() {
+        let mut disk = gpt(2, 8, 9).into_inner();
+        // A readable first entry followed by a missing second entry.
+        disk[512 + 80..512 + 84].copy_from_slice(&2u32.to_le_bytes());
+        disk.truncate(1024 + 128);
+        let mut problems = Vec::new();
+        assert_eq!(
+            gpt_partitions(&mut io::Cursor::new(disk), 512, &mut problems).unwrap(),
+            [(4096, 1024)]
+        );
+        assert!(
+            matches!(&problems[..], [Partition::Problem { start: 1152, why }] if why.contains("GPT entry 1"))
+        );
+        let mut ebr = vec![0u8; 1024];
+        ebr[1022..].copy_from_slice(&[0x55, 0xaa]);
+        ebr[512 + 446 + 4] = 7;
+        ebr[512 + 446 + 8] = 1;
+        ebr[512 + 446 + 12] = 1;
+        ebr[512 + 462 + 4] = 0x0f;
+        ebr[512 + 462 + 8] = 2;
+        problems.clear();
+        assert_eq!(
+            extended_partitions(&mut io::Cursor::new(ebr), 1, 512, &mut problems).unwrap(),
+            [(1024, 512)]
+        );
+        assert!(
+            matches!(&problems[..], [Partition::Problem { start: 1536, why }] if why.contains("extended partition table"))
+        );
     }
 
     #[test]
@@ -1422,11 +1502,13 @@ mod tests {
             ebr[462 + 4] = 0x0F;
             ebr[462 + 8..462 + 12].copy_from_slice(&1u32.to_le_bytes());
         }
-        assert!(extended_partitions(&mut io::Cursor::new(&bytes), 1, 512).is_err());
+        assert!(
+            extended_partitions(&mut io::Cursor::new(&bytes), 1, 512, &mut Vec::new()).is_err()
+        );
         // A properly terminated chain has two distinct logical partitions.
         bytes[2 * 512 + 462 + 4] = 0;
         assert_eq!(
-            extended_partitions(&mut io::Cursor::new(&bytes), 1, 512).unwrap(),
+            extended_partitions(&mut io::Cursor::new(&bytes), 1, 512, &mut Vec::new()).unwrap(),
             [(1024, 512), (1536, 512)]
         );
     }

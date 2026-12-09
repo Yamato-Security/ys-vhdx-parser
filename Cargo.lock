@@ -445,9 +445,8 @@ dependencies = [
 
 [[package]]
 name = "ntfs-core"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df2272abb97429da0b8fc8a6490c7107d91f04ba10786058ad25dae053edf34b"
+version = "0.9.8"
+source = "git+https://github.com/SecurityRonin/ntfs-forensic?rev=1788c52c8701715a73bc681e72bb316394fa9a5d#1788c52c8701715a73bc681e72bb316394fa9a5d"
 dependencies = [
  "bitflags",
  "chrono",

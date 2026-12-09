@@ -12,7 +12,9 @@ publish = false
 
 [dependencies]
 vhdx = { package = "ys-vhdx-parser", version = "1.3.0", path = "../core" }
-ntfs-core = "0.10.0"
+# Upstream PR 19 fixes the 512-byte NTFS fixup stride on 4Kn media.
+# Switch back to a crates.io release once it includes this fix.
+ntfs-core = { git = "https://github.com/SecurityRonin/ntfs-forensic", rev = "1788c52c8701715a73bc681e72bb316394fa9a5d" }
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = "0.19.0"
 ctrlc = { version = "3.5.4", features = ["termination"] }
