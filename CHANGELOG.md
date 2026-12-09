@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+- `ys-vhdx-mount`: `Image::problems` also names partitions that hold a BitLocker-encrypted or
+  ReFS volume, which the reader can't open. They were passed over silently, so a disk with an
+  encrypted system volume and an NTFS recovery partition opened as if the recovery partition
+  were its only Windows volume. A disk with no readable NTFS volume now gives an error that names
+  them instead of "no NTFS volume found". A BitLocker or ReFS volume without a partition table
+  is no longer read as an MBR.
+
 ## 1.2.0 - 2026-11-29
 
 - Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.2.0. The VHDX reader itself is unchanged.

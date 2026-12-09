@@ -98,6 +98,54 @@ fn a_disk_without_ntfs_is_refused() {
     assert_eq!(error.to_string(), "no NTFS volume found");
 }
 
+/// A disk image with an MBR whose partitions start at the given sectors, each holding a boot
+/// sector with the given OEM ID.
+fn mbr_disk(partitions: &[(u32, &[u8; 8])]) -> Vec<u8> {
+    let mut disk = vec![0_u8; 1 << 20];
+    disk[510..512].copy_from_slice(&[0x55, 0xAA]);
+    for (i, (lba, oem)) in partitions.iter().enumerate() {
+        let entry = &mut disk[446 + 16 * i..446 + 16 * (i + 1)];
+        entry[4] = 0x07;
+        entry[8..12].copy_from_slice(&lba.to_le_bytes());
+        entry[12..16].copy_from_slice(&256_u32.to_le_bytes());
+        let boot = *lba as usize * 512;
+        disk[boot + 3..boot + 11].copy_from_slice(*oem);
+        disk[boot + 510..boot + 512].copy_from_slice(&[0x55, 0xAA]);
+    }
+    disk
+}
+
+#[test]
+fn a_disk_with_only_bitlocker_or_refs_volumes_names_them() {
+    let disk = mbr_disk(&[(128, b"-FVE-FS-"), (512, b"ReFS\0\0\0\0")]);
+    let error = Image::from_disk(Box::new(Cursor::new(disk)), 1 << 20, 512)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "partition at byte 65536: BitLocker-encrypted volume, which can't be read without \
+         decrypting it; partition at byte 262144: ReFS volume, which this reader doesn't support"
+    );
+}
+
+#[test]
+fn a_bitlocker_volume_without_a_partition_table_is_not_read_as_an_mbr() {
+    // A BitLocker boot sector also ends in 55 AA. Its boot code must not be taken for
+    // partition entries.
+    let mut volume = vec![0_u8; 1 << 20];
+    volume[3..11].copy_from_slice(b"-FVE-FS-");
+    volume[446..510].fill(0x07);
+    volume[510..512].copy_from_slice(&[0x55, 0xAA]);
+    let error = Image::from_disk(Box::new(Cursor::new(volume)), 1 << 20, 512)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "partition at byte 0: BitLocker-encrypted volume, which can't be read without \
+         decrypting it"
+    );
+}
+
 #[test]
 fn file_readers_stream_and_seek_each_ntfs_storage_layout() {
     use std::io::{Seek, SeekFrom};

@@ -7,7 +7,7 @@ Only the FUSE mounting API requires Linux. This crate is dual-licensed under **R
 Hayabusa reuse the same read-only mounting implementation.
 
 - `image::Image::open`: read VHDX and discover NTFS volumes; inspect `problems` for
-  any partitions that could not be opened.
+  any partitions that could not be opened, including BitLocker-encrypted and ReFS volumes.
 - `image::Image::from_disk`: the same for a disk that the caller reads from another
   container (an E01 image, for example), given as any `Read + Seek + Send`. Logical
   sector sizes are powers of two from 512 through 4096 bytes; smaller supplied values

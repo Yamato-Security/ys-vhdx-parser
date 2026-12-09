@@ -126,7 +126,9 @@ pub struct Image {
     /// The virtual disk's size in bytes.
     pub size: u64,
     pub volumes: Vec<Volume>,
-    /// Unreadable NTFS partitions must remain visible even when another volume opens.
+    /// Partitions whose volume can't be read stay visible even when another volume opens:
+    /// unreadable NTFS volumes, and BitLocker-encrypted or ReFS volumes, which this reader
+    /// can't open.
     pub problems: Vec<String>,
 }
 
@@ -148,7 +150,8 @@ impl Image {
     /// written to. The effective sector size must be a power of two from 512 through 4096.
     ///
     /// # Errors
-    /// When the sector size is invalid, the disk can't be read, or it holds no NTFS volume.
+    /// When the sector size is invalid, the disk can't be read, or it holds no readable NTFS
+    /// volume. The error then names any BitLocker or ReFS volume found instead.
     pub fn from_disk(disk: Box<dyn DiskReader>, size: u64, sector_size: u64) -> io::Result<Image> {
         let sector = sector_size.max(512);
         if sector > 4096 || !sector.is_power_of_two() {
@@ -160,13 +163,19 @@ impl Image {
         let disk: Disk = Arc::new(Mutex::new(disk));
         let mut volumes = Vec::new();
         let mut problems = Vec::new();
-        for (index, (start, len)) in ntfs_partitions(&disk, size, sector)?
-            .into_iter()
-            .enumerate()
-        {
-            match Volume::open(disk.clone(), start, len) {
-                Ok(volume) => volumes.push(volume),
-                Err(e) => problems.push(format!("volume {} at byte {start}: {e}", index + 1)),
+        let mut ntfs = 0;
+        for partition in partitions(&disk, size, sector)? {
+            match partition {
+                Partition::Ntfs { start, len } => {
+                    ntfs += 1;
+                    match Volume::open(disk.clone(), start, len) {
+                        Ok(volume) => volumes.push(volume),
+                        Err(e) => problems.push(format!("volume {ntfs} at byte {start}: {e}")),
+                    }
+                }
+                Partition::Unsupported { start, why } => {
+                    problems.push(format!("partition at byte {start}: {why}"));
+                }
             }
         }
         if volumes.is_empty() {
@@ -1008,17 +1017,46 @@ fn read_runs<R: Read + Seek>(
     ))
 }
 
-/// The NTFS volumes of a disk, as (start, length) in bytes: the partitions of its MBR (extended
-/// partitions included) or GPT whose boot sector names NTFS, or the whole disk when it is one
-/// volume.
-fn ntfs_partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<(u64, u64)>> {
+/// A partition that holds a Windows volume, by the file system its boot sector names.
+#[derive(Debug, PartialEq, Eq)]
+enum Partition {
+    /// An NTFS volume of `len` bytes from byte `start`.
+    Ntfs { start: u64, len: u64 },
+    /// A volume this reader can't open, and why. Reported, so that a disk whose system volume
+    /// is encrypted doesn't pass for one whose only Windows volume is its recovery partition.
+    Unsupported { start: u64, why: &'static str },
+}
+
+/// Why the volume whose boot sector has OEM ID `oem` can't be read, if it is a BitLocker or
+/// ReFS volume. Other file systems, such as an EFI system partition's FAT, aren't Windows
+/// volumes and are passed over silently.
+fn unsupported_volume(oem: &[u8]) -> Option<&'static str> {
+    match oem {
+        b"-FVE-FS-" => {
+            Some("BitLocker-encrypted volume, which can't be read without decrypting it")
+        }
+        b"ReFS\0\0\0\0" => Some("ReFS volume, which this reader doesn't support"),
+        _ => None,
+    }
+}
+
+/// The Windows volumes of a disk, in disk order: the partitions of its MBR (extended partitions
+/// included) or GPT whose boot sector names NTFS, BitLocker or ReFS, or the whole disk when it
+/// is one volume.
+fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>> {
     let mut reader = Window::new(disk.clone(), 0, size);
     let first = read_at(&mut reader, 0, 512)?;
-    let is_ntfs = |reader: &mut Window, start: u64| -> bool {
-        read_at(reader, start + 3, 8).is_ok_and(|oem| oem == b"NTFS    ")
+    let classify = |oem: &[u8], start: u64, len: u64| {
+        if oem == b"NTFS    " {
+            Some(Partition::Ntfs { start, len })
+        } else {
+            unsupported_volume(oem).map(|why| Partition::Unsupported { start, why })
+        }
     };
-    if first.get(3..11) == Some(b"NTFS    ") {
-        return Ok(vec![(0, size)]);
+    // A volume without a partition table. Its boot sector also ends in 55 AA, so it must not
+    // be read as an MBR.
+    if let Some(volume) = classify(&first[3..11], 0, size) {
+        return Ok(vec![volume]);
     }
     let mut candidates = Vec::new();
     if first.get(510..512) == Some(&[0x55, 0xAA]) {
@@ -1041,7 +1079,10 @@ fn ntfs_partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<(u64, 
         .into_iter()
         .filter(|&(start, len)| len > 0 && start < size)
         .map(|(start, len)| (start, len.min(size - start)))
-        .filter(|&(start, _)| is_ntfs(&mut reader, start))
+        .filter_map(|(start, len)| {
+            let oem = read_at(&mut reader, start + 3, 8).ok()?;
+            classify(&oem, start, len)
+        })
         .collect())
 }
 
@@ -1282,6 +1323,51 @@ mod tests {
         let volume = &image.volumes[0];
         let record = record_of(volume, "C/Users/sample/Data/small.txt");
         assert_eq!(volume.read(record, 0, 100).unwrap(), b"resident content\n");
+    }
+
+    #[test]
+    fn bitlocker_and_refs_partitions_are_reported_beside_the_readable_volume() {
+        for (oem, why) in [
+            (&b"-FVE-FS-"[..], "BitLocker-encrypted volume"),
+            (&b"ReFS\0\0\0\0"[..], "ReFS volume"),
+        ] {
+            let (_dir, path) = sample();
+            // A second partition at sector 64, in the fixture's unused boot-loader area.
+            let mut entry = [0; 16];
+            entry[4] = 0x07;
+            entry[8..12].copy_from_slice(&64u32.to_le_bytes());
+            entry[12..16].copy_from_slice(&1u32.to_le_bytes());
+            patch_sample(&path, 446 + 16, &entry);
+            let mut boot = [0; 512];
+            boot[3..11].copy_from_slice(oem);
+            boot[510..].copy_from_slice(&[0x55, 0xAA]);
+            patch_sample(&path, 64 * 512, &boot);
+            let image = Image::open(&path).unwrap();
+            assert_eq!(image.volumes.len(), 1);
+            assert_eq!(image.problems.len(), 1, "{:?}", image.problems);
+            assert!(
+                image.problems[0].starts_with(&format!("partition at byte 32768: {why}")),
+                "{:?}",
+                image.problems
+            );
+        }
+    }
+
+    #[test]
+    fn a_partition_without_a_windows_file_system_is_not_a_problem() {
+        let (_dir, path) = sample();
+        let mut entry = [0; 16];
+        entry[4] = 0x0C;
+        entry[8..12].copy_from_slice(&64u32.to_le_bytes());
+        entry[12..16].copy_from_slice(&1u32.to_le_bytes());
+        patch_sample(&path, 446 + 16, &entry);
+        let mut boot = [0; 512];
+        boot[3..11].copy_from_slice(b"MSDOS5.0");
+        boot[510..].copy_from_slice(&[0x55, 0xAA]);
+        patch_sample(&path, 64 * 512, &boot);
+        let image = Image::open(&path).unwrap();
+        assert_eq!(image.volumes.len(), 1);
+        assert!(image.problems.is_empty(), "{:?}", image.problems);
     }
 
     fn gpt(table: u64, first: u64, last: u64) -> io::Cursor<Vec<u8>> {
