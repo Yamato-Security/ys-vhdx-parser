@@ -203,7 +203,15 @@ impl Filesystem for ImageFs {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    // `_kill_suid_gid` only accompanies a truncating open, which the access-mode check refuses.
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         if flags.0 & libc_access_mode() != 0 {
             return reply.error(Errno::EROFS);
         }

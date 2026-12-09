@@ -14,6 +14,9 @@
   partitions instead of "no NTFS volume found".
 - `ys-vhdx-mount`: a BitLocker, BitLocker To Go or ReFS volume without a partition table is no
   longer read as an MBR. Its boot sector also ends in `55 AA`.
+- `ys-vhdx-mount`: update `ntfs-core` to 0.10.0, `fuser` to 0.19.0, `ctrlc` to 3.5.4 and the
+  test dependency `sha2` to 0.11.3, and refresh the lockfile. With fuser 0.19, unmounting as root
+  is lazy, as it already was for other users.
 
 ## 1.2.0 - 2026-11-29
 
