@@ -1,5 +1,11 @@
 # Changes
 
+## Unreleased
+
+- Report partitions that extend beyond the disk image while keeping readable NTFS evidence available.
+- Read MFT and directory index records on native 4 KiB-sector NTFS volumes.
+- Expose the NTFS logical sector size and reparse-point status to image collectors.
+
 ## 1.3.0 - 2026-12-09
 
 - Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.3.0. The VHDX reader itself is unchanged.
