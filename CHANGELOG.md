@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Read local WOF file-provider data by chunk in NTFS images and Linux FUSE. Support XPRESS4K, XPRESS8K, XPRESS16K and LZX.
+- Expose app execution alias buffers as metadata and refuse to open aliases or unsupported reparse points as ordinary files.
+- Return logical zeros for uninitialized LZNT1 ranges without decoding stale clusters.
+- Refresh compatible locked dependencies.
+
 - Report partitions that extend beyond the disk image while keeping readable NTFS evidence available.
 - Read MFT and directory index records on native 4 KiB-sector NTFS volumes.
 - Expose the NTFS logical sector size and reparse-point status to image collectors.

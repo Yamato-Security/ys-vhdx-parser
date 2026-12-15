@@ -21,3 +21,5 @@
 pub mod image;
 #[cfg(target_os = "linux")]
 pub mod image_mount;
+
+mod wof;

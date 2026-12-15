@@ -33,3 +33,25 @@ when a callback has already detached the image. The CLI and orchestration remain
 The VHDX reader is the workspace's `ys-vhdx-parser`; `ntfs-core`, `fuser` and `ctrlc`
 provide NTFS decoding, the FUSE protocol and signal delivery respectively. Source
 images are opened read-only and writes through the mount are refused.
+
+## Reparse metadata and logical reads
+
+`Volume::stat` keeps `reparse_point` set for compressed files. For a file, call
+`Volume::reparse_point(record)` to distinguish the following cases.
+
+- `ReparsePoint::Wof` indicates a local [WOF file provider](https://learn.microsoft.com/en-us/windows/win32/api/wofapi/ns-wofapi-wof_file_compression_info_v1).
+  `Image::file_reader`, `Volume::read` and Linux FUSE return the logical file.
+  XPRESS4K, XPRESS8K, XPRESS16K and LZX are supported. Seek reads decode only
+  overlapping chunks, in batches of up to 64. The original compressed bytes
+  remain available through `Image::stream_reader` with `Stream::Data("WofCompressedData".into())`.
+- `ReparsePoint::AppExecLink` returns the original reparse buffer for a
+  Windows app execution alias. Save it separately as metadata if needed.
+- `ReparsePoint::Other` identifies a tag with no supported local data provider,
+  including WIM-backed WOF. The tag may be absent on a flag-only entry.
+
+Alias and unsupported file opens fail. No target paths are resolved. Skip
+directory reparse points when walking a tree. Malformed metadata and damaged
+compressed chunks return errors. A successful range read checks the chunks
+it touches and does not verify the integrity of the rest of the file.
+Uninitialized LZNT1 data reads as logical zeros, even when the underlying
+clusters contain stale bytes.

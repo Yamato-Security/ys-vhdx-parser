@@ -22,13 +22,17 @@
 //! ([`Image::from_disk`]), such as an E01 image. The volumes are found from the MBR or GPT (or the
 //! whole disk is one volume), and each NTFS volume's directories and files are read with
 //! ntfs-core, which also accepts the boot sectors that DiscUtils writes (jump instruction and
-//! `55 AA` signature zeroed). Nothing is written to the image: `juntei mount` and `auto-parse`
-//! serve these files through FUSE.
+//! `55 AA` signature zeroed). Juntei reads these files directly and can also expose them
+//! through a read-only FUSE mount on Linux.
 
+#[path = "reparse.rs"]
+mod reparse;
+pub use crate::wof::WofCompression;
 use ntfs_core::{
     Attribute, AttributeBody, Filetime, IndexEntry, IndexRoot, MftRecordHeader, NtfsFs, Run,
     StandardInformation,
 };
+pub use reparse::ReparsePoint;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -55,7 +59,7 @@ const NAME_DIRECTORY: u32 = 0x1000_0000;
 const NAMESPACE_DOS: u8 = 2;
 /// Attribute flag of an EFS-encrypted value.
 const ATTR_ENCRYPTED: u16 = 0x4000;
-/// A compressed stream is decompressed whole: larger ones are refused.
+/// An initialized LZNT1 stream is decompressed whole. WOF reads are chunked.
 const MAX_DECOMPRESSED: u64 = 1 << 30;
 /// A directory's index is read whole: a larger `$INDEX_ALLOCATION` is refused.
 const MAX_INDEX_ALLOCATION: u64 = 1 << 30;
@@ -262,7 +266,8 @@ impl Image {
     /// Open a file in a volume for streaming reads, keeping the image alive for the reader.
     ///
     /// # Errors
-    /// When the volume index or record is invalid, or the record is a directory.
+    /// When the volume index or record is invalid, the record is a directory, or a
+    /// reparse point cannot supply local file data.
     pub fn file_reader(self: &Arc<Self>, volume: usize, record: u64) -> io::Result<FileReader> {
         let selected = self.volumes.get(volume).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "volume index out of range")
@@ -273,6 +278,9 @@ impl Image {
                 io::ErrorKind::InvalidInput,
                 "cannot read a directory as a file",
             ));
+        }
+        if stat.reparse_point {
+            selected.check_reparse_data(record)?;
         }
         Ok(FileReader {
             image: self.clone(),
@@ -420,6 +428,10 @@ enum Layout {
         size: u64,
         initialized: u64,
     },
+    /// A file-provider WOF file and its local backing stream.
+    Wof(crate::wof::Wof, reparse::Source),
+    /// A reparse point without readable file data. Never follow it.
+    Reparse(u64, ReparsePoint),
     /// Content that can't be read (EFS-encrypted, or compressed and too large), and its size.
     Unreadable(u64, &'static str),
 }
@@ -429,7 +441,9 @@ impl Layout {
         match self {
             Layout::Empty => 0,
             Layout::Resident(bytes) => bytes.len() as u64,
-            Layout::Runs { size, .. }
+            Layout::Wof(wof, _) => wof.size,
+            Layout::Reparse(size, _)
+            | Layout::Runs { size, .. }
             | Layout::Compressed { size, .. }
             | Layout::Unreadable(size, _) => *size,
         }
@@ -692,23 +706,37 @@ impl Volume {
             .and_then(|a| a.resident_content(&bytes))
             .and_then(|content| StandardInformation::parse(content).ok());
         let zero = Filetime(0);
-        let size = if directory {
-            0
+        let layout = if directory {
+            None
         } else {
-            self.layout(record, None)?.size()
+            Some(self.layout(record, None)?)
         };
         Ok(Stat {
             directory,
-            reparse_point: attributes.iter().any(|a| a.type_code == ATTR_REPARSE_POINT)
+            reparse_point: matches!(
+                layout.as_deref(),
+                Some(Layout::Wof(..) | Layout::Reparse(..))
+            ) || attributes.iter().any(|a| a.type_code == ATTR_REPARSE_POINT)
                 || times
                     .as_ref()
                     .is_some_and(|info| info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0),
-            size,
+            size: layout.map_or(0, |l| l.size()),
             created: times.as_ref().map_or(zero, |t| t.created),
             modified: times.as_ref().map_or(zero, |t| t.modified),
             changed: times.as_ref().map_or(zero, |t| t.mft_modified),
             accessed: times.as_ref().map_or(zero, |t| t.accessed),
         })
+    }
+
+    // Reject metadata-only entries even when callers never read a zero-size file.
+    pub(crate) fn check_reparse_data(&self, record: u64) -> io::Result<()> {
+        match &*self.layout(record, None)? {
+            Layout::Wof(..) => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reparse point has no readable file data",
+            )),
+        }
     }
 
     /// Up to `len` bytes of file `record`'s content from `offset`; fewer at its end.
@@ -730,18 +758,28 @@ impl Volume {
         let layout = self.layout(record, stream)?;
         let size = layout.size();
         let end = offset.saturating_add(len as u64).min(size);
-        if offset >= end {
+        if offset >= end && !matches!(*layout, Layout::Reparse(..)) {
             return Ok(Vec::new());
         }
         let (from, to) = (offset as usize, end as usize);
         match &*layout {
             Layout::Empty => Ok(Vec::new()),
             Layout::Resident(bytes) => Ok(bytes[from..to].to_vec()),
+            Layout::Wof(wof, data) => wof.read(offset, end, |at, len| data.read(self, at, len)),
+            Layout::Reparse(..) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reparse point has no readable file data",
+            )),
             Layout::Compressed {
                 name,
                 size,
                 initialized,
             } => {
+                // Allocated, uninitialized LZNT1 units may contain no valid
+                // compressed stream. NTFS defines these bytes as logical zeroes.
+                if offset >= *initialized {
+                    return Ok(vec![0; (end - offset) as usize]);
+                }
                 let bytes =
                     self.compressed_content(record, stream, name.as_deref(), *size, *initialized)?;
                 Ok(bytes[from..to].to_vec())
@@ -750,7 +788,7 @@ impl Volume {
             Layout::Runs {
                 runs, initialized, ..
             } => {
-                let mut out = vec![0u8; to - from];
+                let mut out = vec![0u8; (end - offset) as usize];
                 let mut data = lock(&self.data)?;
                 read_runs(&mut *data, runs, self.cluster_size, offset, &mut out)?;
                 // past the initialized size the stream reads as zeros, whatever its clusters hold
@@ -818,7 +856,10 @@ impl Volume {
     }
 
     fn read_layout(&self, record: u64, stream: Option<&Stream>) -> io::Result<Layout> {
-        let records = self.records(record)?;
+        let (records, has_reparse) = self.records_with_reparse_hint(record)?;
+        if stream.is_none() && has_reparse {
+            return self.reparse_layout(record, &records);
+        }
         let (type_code, name) = stream.map_or((ATTR_DATA, None), |s| {
             let (type_code, name) = s.attribute();
             (type_code, Some(name))
@@ -881,7 +922,7 @@ impl Volume {
                 } else if attribute.is_compressed() {
                     if matches!(stream, Some(s) if !matches!(s, Stream::Data(_))) {
                         Layout::Unreadable(real_size, "compressed index attribute")
-                    } else if real_size > MAX_DECOMPRESSED {
+                    } else if initialized_size != 0 && real_size > MAX_DECOMPRESSED {
                         Layout::Unreadable(real_size, "compressed content too large to read")
                     } else {
                         Layout::Compressed {
@@ -911,11 +952,22 @@ impl Volume {
 
     /// Record `record` and, when it has an attribute list, the other records it names.
     fn records(&self, record: u64) -> io::Result<Vec<Vec<u8>>> {
+        Ok(self.records_with_reparse_hint(record)?.0)
+    }
+
+    fn records_with_reparse_hint(&self, record: u64) -> io::Result<(Vec<Vec<u8>>, bool)> {
         let base = self.fs.read_record(record).map_err(other)?;
         let header = MftRecordHeader::parse(&base).map_err(other)?;
         let attributes =
             ntfs_core::parse_attributes(&base, usize::from(header.first_attribute_offset))
                 .map_err(other)?;
+        let mut reparse = attributes.iter().any(|a| {
+            a.type_code == ATTR_REPARSE_POINT
+                || (a.type_code == ATTR_STANDARD_INFORMATION
+                    && a.resident_content(&base)
+                        .and_then(|b| StandardInformation::parse(b).ok())
+                        .is_some_and(|si| si.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+        });
         let mut records = Vec::new();
         if let Some(list) = attributes
             .iter()
@@ -928,6 +980,7 @@ impl Volume {
             };
             let mut seen = std::collections::BTreeSet::from([record]);
             for entry in ntfs_core::parse_attribute_list(&content).map_err(other)? {
+                reparse |= entry.type_code == ATTR_REPARSE_POINT;
                 let number = entry.base_reference.record_number;
                 if seen.insert(number) {
                     records.push(self.fs.read_record(number).map_err(other)?);
@@ -935,7 +988,7 @@ impl Volume {
             }
         }
         records.insert(0, base);
-        Ok(records)
+        Ok((records, reparse))
     }
 }
 
@@ -1347,6 +1400,183 @@ mod tests {
         assert!(offset % (1 << 20) + replacement.len() as u64 <= 1 << 20);
         file.seek(SeekFrom::Start(physical)).unwrap();
         file.write_all(replacement).unwrap();
+    }
+
+    #[test]
+    fn uninitialized_compressed_data_is_zero_without_reading_old_clusters() {
+        let (_dir, path) = sample();
+        let image = Image::open(&path).unwrap();
+        let volume = &image.volumes[0];
+        let record = record_of(volume, "C/Users/sample/Data/compressed/text.log");
+        let mut bytes = volume.fs.read_record(record).unwrap();
+        let header = MftRecordHeader::parse(&bytes).unwrap();
+        let attrs =
+            ntfs_core::parse_attributes(&bytes, header.first_attribute_offset.into()).unwrap();
+        let attr = attrs
+            .iter()
+            .find(|a| a.type_code == ATTR_DATA && a.is_compressed())
+            .unwrap();
+        bytes[attr.offset + 56..attr.offset + 64].fill(0); // initialized size
+        let cluster = volume
+            .fs
+            .runs_by_record(record, None)
+            .unwrap()
+            .iter()
+            .find_map(|r| r.lcn)
+            .unwrap();
+        let data_at = volume.start + volume.cluster_size * cluster;
+        let at = record_offset(volume, record);
+        let sector = volume.fs.boot().bytes_per_sector;
+        drop(image);
+        patch_sample(&path, at, &with_fixups(bytes, sector.into()));
+        patch_sample(&path, data_at, &[0xff, 0xff]);
+        let image = Image::open(&path).unwrap();
+        let volume = &image.volumes[0];
+        assert_eq!(volume.read(record, 0, 4096).unwrap(), vec![0; 4096]);
+        assert_eq!(volume.read(record, 679_997, 20).unwrap(), [0; 3]);
+        assert!(volume.compressed.lock().unwrap().files.is_empty());
+    }
+
+    fn resident(ty: u32, name: &str, id: u16, bytes: &[u8]) -> Vec<u8> {
+        let name: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let offset = (24 + name.len()).next_multiple_of(8);
+        let length = (offset + bytes.len()).next_multiple_of(8);
+        let mut attr = vec![0; length];
+        attr[0..4].copy_from_slice(&ty.to_le_bytes());
+        attr[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+        attr[9] = (name.len() / 2) as u8;
+        attr[10] = 24;
+        attr[14..16].copy_from_slice(&id.to_le_bytes());
+        attr[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        attr[20..22].copy_from_slice(&(offset as u16).to_le_bytes());
+        attr[24..24 + name.len()].copy_from_slice(&name);
+        attr[offset..offset + bytes.len()].copy_from_slice(bytes);
+        attr
+    }
+
+    const SMALL: &str = "C/Users/sample/Data/small.txt";
+
+    // Replace just one record in the private copy of the sample disk. Omit
+    // the SI flag to exercise both the attribute and attribute-list routes.
+    fn set_reparse(path: &Path, point: &[u8], wof: bool, backing: Option<&[u8]>) -> u64 {
+        let image = Image::open(path).unwrap();
+        let vol = &image.volumes[0];
+        let id = record_of(vol, SMALL);
+        let mut bytes = vol.fs.read_record(id).unwrap();
+        let header = MftRecordHeader::parse(&bytes).unwrap();
+        let attrs =
+            ntfs_core::parse_attributes(&bytes, header.first_attribute_offset.into()).unwrap();
+        let offset = attrs
+            .iter()
+            .find(|a| a.type_code == ATTR_DATA)
+            .unwrap()
+            .offset;
+        let mut body = if wof {
+            let mut sparse = vec![0; 80];
+            sparse[0] = 0x80;
+            sparse[4] = 80;
+            sparse[8] = 1;
+            sparse[13] = 0x80;
+            sparse[14] = 4;
+            sparse[32] = 72;
+            let clusters = 4099u64.div_ceil(vol.cluster_size);
+            sparse[24..32].copy_from_slice(&(clusters - 1).to_le_bytes());
+            sparse[40..48].copy_from_slice(&(clusters * vol.cluster_size).to_le_bytes());
+            sparse[48..56].copy_from_slice(&4099u64.to_le_bytes());
+            sparse[56..64].copy_from_slice(&4099u64.to_le_bytes());
+            sparse[72..75].copy_from_slice(&[1, clusters as u8, 0]);
+            sparse
+        } else {
+            resident(ATTR_DATA, "", 4, &[])
+        };
+        if let Some(data) = backing {
+            body.extend(resident(ATTR_DATA, "WofCompressedData", 5, data));
+        }
+        body.extend(resident(ATTR_REPARSE_POINT, "", 6, point));
+        body.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        let end = offset + body.len();
+        bytes[offset..].fill(0);
+        bytes[offset..end].copy_from_slice(&body);
+        bytes[24..28].copy_from_slice(&(end as u32).to_le_bytes());
+        bytes[40..42].copy_from_slice(&7u16.to_le_bytes());
+        let patch = with_fixups(bytes, vol.fs.boot().bytes_per_sector.into());
+        let at = record_offset(vol, id);
+        drop(image);
+        patch_sample(path, at, &patch);
+        id
+    }
+
+    const WOF: [u8; 24] = [
+        0x17, 0, 0, 0x80, 16, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn wof_is_seekable_and_backing_stream_stays_raw() {
+        let (_dir, path) = sample();
+        let chunk = crate::wof::tests::repeat_a(4096);
+        let mut packed = (chunk.len() as u32).to_le_bytes().to_vec();
+        packed.extend(chunk);
+        packed.extend(b"end");
+        let id = set_reparse(&path, &WOF, true, Some(&packed));
+        let image = Arc::new(Image::open(&path).unwrap());
+        let vol = &image.volumes[0];
+        assert!(vol.stat(id).unwrap().reparse_point);
+        assert_eq!(
+            vol.reparse_point(id).unwrap(),
+            Some(ReparsePoint::Wof(WofCompression::Xpress4K))
+        );
+        let mut f = image.file_reader(0, id).unwrap();
+        assert_eq!(f.len(), 4099);
+        f.seek(SeekFrom::End(-5)).unwrap();
+        let mut tail = Vec::new();
+        f.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, b"AAend");
+        assert_eq!(
+            read_stream(&image, id, &Stream::Data("wofcompresseddata".into())).unwrap(),
+            packed
+        );
+        assert_eq!(vol.read(id, 4090, 100).unwrap(), b"AAAAAAend");
+        assert!(vol.read(id, 4099, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn alias_outside_base_record_is_inert_and_unknown_tags_are_not_opened() {
+        let (_dir, path) = sample();
+        let alias = [0x1b, 0, 0, 0x80, 4, 0, 0, 0, 3, 0, 0, 0];
+        let id = set_reparse(&path, &alias, false, None);
+        with_extension_record(&path, SMALL, ATTR_REPARSE_POINT);
+        let image = Arc::new(Image::open(&path).unwrap());
+        let vol = &image.volumes[0];
+        assert!(vol.stat(id).unwrap().reparse_point);
+        assert_eq!(
+            vol.reparse_point(id).unwrap(),
+            Some(ReparsePoint::AppExecLink(alias.to_vec()))
+        );
+        assert!(image.file_reader(0, id).is_err());
+        assert!(vol.read(id, 0, 10).is_err());
+        let (_dir, path) = sample();
+        let id = set_reparse(&path, &[3, 0, 0, 0xa0, 0, 0, 0, 0], false, None);
+        let image = Arc::new(Image::open(&path).unwrap());
+        assert_eq!(
+            image.volumes[0].reparse_point(id).unwrap(),
+            Some(ReparsePoint::Other(Some(0xa000_0003)))
+        );
+        assert!(image.file_reader(0, id).is_err());
+    }
+
+    #[test]
+    fn bad_wof_never_returns_the_sparse_placeholder() {
+        let mut wim = WOF;
+        wim[12] = 1;
+        let mut invalid = WOF;
+        invalid[20] = 4;
+        for point in [&WOF[..], &WOF[..22], &wim[..], &invalid[..]] {
+            let (_dir, path) = sample();
+            let id = set_reparse(&path, point, true, None);
+            let image = Arc::new(Image::open(&path).unwrap());
+            assert!(image.file_reader(0, id).is_err());
+            assert!(image.volumes[0].read(id, 0, 512).is_err());
+        }
     }
 
     #[test]
