@@ -913,14 +913,17 @@ impl Volume {
                 break;
             }
         }
-        let first = pieces.iter().find(|(_, a)| starts(a));
-        let Some((at, attribute)) = first else {
-            return match stream {
-                Some(stream) if !pieces.is_empty() => Err(io::Error::other(format!(
-                    "the {stream} of record {record} is incomplete: it has no piece from VCN 0"
-                ))),
-                _ => Ok(Layout::Empty),
-            };
+        // A folder may legitimately have no $DATA stream at all.
+        // A continuation cannot tell us the file size without its first extent.
+        if pieces.is_empty() {
+            return Ok(Layout::Empty);
+        }
+        let Some((at, attribute)) = pieces.iter().find(|(_, a)| starts(a)) else {
+            let name = stream.map_or_else(|| "$DATA".to_owned(), ToString::to_string);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the {name} of record {record} is incomplete: it has no piece from VCN 0"),
+            ));
         };
         let bytes = &records[*at];
         Ok(match attribute.body {
@@ -1663,6 +1666,88 @@ mod tests {
         drop(image);
         patch_sample(path, at, &patch);
         id
+    }
+
+    const FRAGMENTED: &str = "C/Users/sample/Data/fragmented.bin";
+
+    // Change one header field of the nonresident unnamed stream in the fixture.
+    fn patch_data_field(path: &Path, id: u64, field: usize, value: u64) {
+        let image = Image::open(path).unwrap();
+        let vol = &image.volumes[0];
+        let mut bytes = vol.fs.read_record(id).unwrap();
+        let header = MftRecordHeader::parse(&bytes).unwrap();
+        let attrs =
+            ntfs_core::parse_attributes(&bytes, header.first_attribute_offset.into()).unwrap();
+        let data = attrs
+            .iter()
+            .find(|a| a.type_code == ATTR_DATA && a.name.is_none())
+            .unwrap();
+        assert!(data.non_resident);
+        let offset = data.offset + field;
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+        let patch = with_fixups(bytes, vol.fs.boot().bytes_per_sector.into());
+        let at = record_offset(vol, id);
+        drop(image);
+        patch_sample(path, at, &patch);
+    }
+
+    #[test]
+    fn missing_initial_extent_does_not_create_a_readable_empty_file() {
+        for cloud in [false, true] {
+            let (_dir, path) = sample();
+            let id = if cloud {
+                add_reparse(&path, FRAGMENTED, &CLOUD)
+            } else {
+                record_of(&Image::open(&path).unwrap().volumes[0], FRAGMENTED)
+            };
+            patch_data_field(&path, id, 16, 1); // Only a continuation from VCN 1 remains.
+            let image = Arc::new(Image::open(&path).unwrap());
+            let volume = &image.volumes[0];
+            let err = image
+                .file_reader(0, id)
+                .err()
+                .expect("missing first extent");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("VCN 0"), "{err}");
+            assert!(volume.stat(id).is_err());
+            assert!(volume.read(id, 0, 1).is_err());
+            if cloud {
+                assert!(volume.reparse_point(id).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_cloud_data_must_be_fully_initialized() {
+        let (_dir, path) = sample();
+        let original = {
+            let image = Image::open(&path).unwrap();
+            let vol = &image.volumes[0];
+            let id = record_of(vol, FRAGMENTED);
+            let size = vol.stat(id).unwrap().size;
+            assert!(size > 1024);
+            vol.read(id, 0, size as usize).unwrap()
+        };
+        let id = add_reparse(&path, FRAGMENTED, &CLOUD);
+        {
+            let image = Image::open(&path).unwrap();
+            let vol = &image.volumes[0];
+            assert!(matches!(
+                vol.reparse_point(id).unwrap(),
+                Some(ReparsePoint::LocalData(_))
+            ));
+            assert_eq!(vol.read(id, 0, original.len()).unwrap(), original);
+        }
+        patch_data_field(&path, id, 56, 1024); // Only the first KiB is initialized.
+        let image = Arc::new(Image::open(&path).unwrap());
+        assert!(matches!(
+            image.volumes[0].reparse_point(id).unwrap(),
+            Some(ReparsePoint::Other(_))
+        ));
+        assert_eq!(
+            image.file_reader(0, id).err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 
     #[test]
