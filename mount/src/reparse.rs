@@ -23,11 +23,13 @@ use crate::wof::Wof;
 
 const WOF: u32 = 0x8000_0017;
 const APP_EXEC_LINK: u32 = 0x8000_001b;
+/// Tags with this bit (junctions, symbolic links, mount points) stand for another path.
+const NAME_SURROGATE: u32 = 0x2000_0000;
 const MAX_REPARSE: u64 = 16 * 1024;
 const BACKING: &str = "WofCompressedData";
 
-/// A file reparse point as stored in an image. Only file-provider WOF has
-/// logical content that can be opened through the ordinary unnamed stream.
+/// A reparse point as stored in an image. File-provider WOF and [`ReparsePoint::LocalData`]
+/// have logical content that can be opened through the ordinary unnamed stream.
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ReparsePoint {
@@ -35,7 +37,13 @@ pub enum ReparsePoint {
     Wof(WofCompression),
     /// Inert Windows application execution alias (complete reparse buffer).
     AppExecLink(Vec<u8>),
-    /// Any other tag, or just a reparse flag with no attribute.
+    /// Another provider's tag on a record whose unnamed stream is completely stored on the
+    /// volume, for example a downloaded OneDrive file or a OneDrive folder. Reads return that
+    /// stream, and a directory's own index lists its children. The provider is never called.
+    LocalData(u32),
+    /// A link, junction or mount point, a tag whose data is not all on the volume (such as an
+    /// online-only OneDrive file, deduplicated or WIM-backed data), or a reparse flag with no
+    /// attribute.
     Other(Option<u32>),
 }
 
@@ -123,6 +131,7 @@ impl Volume {
     pub fn reparse_point(&self, record: u64) -> io::Result<Option<ReparsePoint>> {
         Ok(match &*self.layout(record, None)? {
             Layout::Wof(wof, _) => Some(ReparsePoint::Wof(wof.compression)),
+            Layout::Local(tag, _) => Some(ReparsePoint::LocalData(*tag)),
             Layout::Reparse(_, point) => Some(point.clone()),
             _ => None,
         })
@@ -182,7 +191,7 @@ impl Volume {
         let tag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let length = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
         if !matches!(tag, APP_EXEC_LINK | WOF) {
-            return Ok(Layout::Reparse(size, ReparsePoint::Other(Some(tag))));
+            return self.other_layout(record, records, size, tag);
         }
         if length + 8 != bytes.len() {
             return Err(invalid("invalid NTFS reparse payload length"));
@@ -228,5 +237,49 @@ impl Volume {
             Wof::new(compression, size, packed.size())?,
             packed,
         ))
+    }
+
+    /// Read another provider's file through its unnamed stream only when every byte of that
+    /// stream is on the volume. A sparse range may be data the provider never downloaded.
+    fn other_layout(
+        &self,
+        record: u64,
+        records: &[Vec<u8>],
+        size: u64,
+        tag: u32,
+    ) -> io::Result<Layout> {
+        if tag & NAME_SURROGATE == 0 {
+            let data = self.data_layout(record, None, records)?;
+            if is_local(&data, self.cluster_size) {
+                return Ok(Layout::Local(tag, Box::new(data)));
+            }
+        }
+        Ok(Layout::Reparse(size, ReparsePoint::Other(Some(tag))))
+    }
+}
+
+/// Whether a plain stream layout holds all of its bytes. Compressed data is refused: a sparse
+/// compression unit can't be told apart from a range that was never stored.
+fn is_local(data: &Layout, cluster_size: u64) -> bool {
+    match data {
+        Layout::Empty | Layout::Resident(_) => true,
+        Layout::Runs {
+            runs,
+            size,
+            initialized,
+        } => {
+            let mut covered = 0u64;
+            for run in runs {
+                if covered >= *size {
+                    break;
+                }
+                if run.lcn.is_none() {
+                    return false;
+                }
+                covered = covered.saturating_add(run.length.saturating_mul(cluster_size));
+            }
+            initialized == size && covered >= *size
+        }
+        _ => false,
     }
 }

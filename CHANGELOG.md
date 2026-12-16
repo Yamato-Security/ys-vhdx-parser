@@ -4,6 +4,7 @@
 
 - Read local WOF file-provider data by chunk in NTFS images and Linux FUSE. Support XPRESS4K, XPRESS8K, XPRESS16K and LZX.
 - Expose app execution alias buffers as metadata and refuse to open aliases or unsupported reparse points as ordinary files.
+- Read files and folders of other reparse providers, such as downloaded OneDrive files, when their unnamed stream is completely stored on the volume. Links, junctions, mount points and online-only files stay unreadable.
 - Return logical zeros for uninitialized LZNT1 ranges without decoding stale clusters.
 - Update the Linux FUSE adapter to fuser 0.20 and refresh compatible locked dependencies.
 

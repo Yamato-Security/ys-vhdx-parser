@@ -432,6 +432,9 @@ enum Layout {
     Wof(crate::wof::Wof, reparse::Source),
     /// A reparse point without readable file data. Never follow it.
     Reparse(u64, ReparsePoint),
+    /// A reparse point of another provider whose unnamed stream is completely stored on the
+    /// volume, such as a downloaded OneDrive file. Reads return that stream as it is.
+    Local(u32, Box<Layout>),
     /// Content that can't be read (EFS-encrypted, or compressed and too large), and its size.
     Unreadable(u64, &'static str),
 }
@@ -442,6 +445,7 @@ impl Layout {
             Layout::Empty => 0,
             Layout::Resident(bytes) => bytes.len() as u64,
             Layout::Wof(wof, _) => wof.size,
+            Layout::Local(_, data) => data.size(),
             Layout::Reparse(size, _)
             | Layout::Runs { size, .. }
             | Layout::Compressed { size, .. }
@@ -715,7 +719,7 @@ impl Volume {
             directory,
             reparse_point: matches!(
                 layout.as_deref(),
-                Some(Layout::Wof(..) | Layout::Reparse(..))
+                Some(Layout::Wof(..) | Layout::Reparse(..) | Layout::Local(..))
             ) || attributes.iter().any(|a| a.type_code == ATTR_REPARSE_POINT)
                 || times
                     .as_ref()
@@ -731,7 +735,7 @@ impl Volume {
     // Reject metadata-only entries even when callers never read a zero-size file.
     pub(crate) fn check_reparse_data(&self, record: u64) -> io::Result<()> {
         match &*self.layout(record, None)? {
-            Layout::Wof(..) => Ok(()),
+            Layout::Wof(..) | Layout::Local(..) => Ok(()),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "reparse point has no readable file data",
@@ -755,18 +759,22 @@ impl Volume {
         offset: u64,
         len: usize,
     ) -> io::Result<Vec<u8>> {
-        let layout = self.layout(record, stream)?;
+        let cached = self.layout(record, stream)?;
+        let layout = match &*cached {
+            Layout::Local(_, data) => data.as_ref(),
+            layout => layout,
+        };
         let size = layout.size();
         let end = offset.saturating_add(len as u64).min(size);
-        if offset >= end && !matches!(*layout, Layout::Reparse(..)) {
+        if offset >= end && !matches!(layout, Layout::Reparse(..)) {
             return Ok(Vec::new());
         }
         let (from, to) = (offset as usize, end as usize);
-        match &*layout {
+        match layout {
             Layout::Empty => Ok(Vec::new()),
             Layout::Resident(bytes) => Ok(bytes[from..to].to_vec()),
             Layout::Wof(wof, data) => wof.read(offset, end, |at, len| data.read(self, at, len)),
-            Layout::Reparse(..) => Err(io::Error::new(
+            Layout::Reparse(..) | Layout::Local(..) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "reparse point has no readable file data",
             )),
@@ -860,6 +868,16 @@ impl Volume {
         if stream.is_none() && has_reparse {
             return self.reparse_layout(record, &records);
         }
+        self.data_layout(record, stream, &records)
+    }
+
+    /// Where a stream's content is, without looking at the record's reparse point.
+    fn data_layout(
+        &self,
+        record: u64,
+        stream: Option<&Stream>,
+        records: &[Vec<u8>],
+    ) -> io::Result<Layout> {
         let (type_code, name) = stream.map_or((ATTR_DATA, None), |s| {
             let (type_code, name) = s.attribute();
             (type_code, Some(name))
@@ -937,7 +955,7 @@ impl Volume {
                         Some(stream) => {
                             let pieces = pieces.iter().map(|(at, a)| (*at, a)).collect();
                             let what = format!("the {stream} of record {record}");
-                            assemble(&records, pieces, &what)?.0
+                            assemble(records, pieces, &what)?.0
                         }
                     };
                     Layout::Runs {
@@ -1458,7 +1476,14 @@ mod tests {
 
     // Replace just one record in the private copy of the sample disk. Omit
     // the SI flag to exercise both the attribute and attribute-list routes.
-    fn set_reparse(path: &Path, point: &[u8], wof: bool, backing: Option<&[u8]>) -> u64 {
+    // Without `wof`, the unnamed stream is resident and holds `content`.
+    fn set_reparse(
+        path: &Path,
+        point: &[u8],
+        wof: bool,
+        backing: Option<&[u8]>,
+        content: &[u8],
+    ) -> u64 {
         let image = Image::open(path).unwrap();
         let vol = &image.volumes[0];
         let id = record_of(vol, SMALL);
@@ -1487,7 +1512,7 @@ mod tests {
             sparse[72..75].copy_from_slice(&[1, clusters as u8, 0]);
             sparse
         } else {
-            resident(ATTR_DATA, "", 4, &[])
+            resident(ATTR_DATA, "", 4, content)
         };
         if let Some(data) = backing {
             body.extend(resident(ATTR_DATA, "WofCompressedData", 5, data));
@@ -1517,7 +1542,7 @@ mod tests {
         let mut packed = (chunk.len() as u32).to_le_bytes().to_vec();
         packed.extend(chunk);
         packed.extend(b"end");
-        let id = set_reparse(&path, &WOF, true, Some(&packed));
+        let id = set_reparse(&path, &WOF, true, Some(&packed), &[]);
         let image = Arc::new(Image::open(&path).unwrap());
         let vol = &image.volumes[0];
         assert!(vol.stat(id).unwrap().reparse_point);
@@ -1543,7 +1568,7 @@ mod tests {
     fn alias_outside_base_record_is_inert_and_unknown_tags_are_not_opened() {
         let (_dir, path) = sample();
         let alias = [0x1b, 0, 0, 0x80, 4, 0, 0, 0, 3, 0, 0, 0];
-        let id = set_reparse(&path, &alias, false, None);
+        let id = set_reparse(&path, &alias, false, None, &[]);
         with_extension_record(&path, SMALL, ATTR_REPARSE_POINT);
         let image = Arc::new(Image::open(&path).unwrap());
         let vol = &image.volumes[0];
@@ -1555,13 +1580,112 @@ mod tests {
         assert!(image.file_reader(0, id).is_err());
         assert!(vol.read(id, 0, 10).is_err());
         let (_dir, path) = sample();
-        let id = set_reparse(&path, &[3, 0, 0, 0xa0, 0, 0, 0, 0], false, None);
+        let id = set_reparse(&path, &[3, 0, 0, 0xa0, 0, 0, 0, 0], false, None, &[]);
         let image = Arc::new(Image::open(&path).unwrap());
         assert_eq!(
             image.volumes[0].reparse_point(id).unwrap(),
             Some(ReparsePoint::Other(Some(0xa000_0003)))
         );
         assert!(image.file_reader(0, id).is_err());
+    }
+
+    // IO_REPARSE_TAG_CLOUD_6, as OneDrive uses, with an opaque payload.
+    const CLOUD: [u8; 16] = [0x1a, 0x60, 0, 0x90, 8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+
+    #[test]
+    fn other_provider_data_is_read_only_when_all_of_it_is_local() {
+        // A downloaded cloud file keeps its bytes in the unnamed stream.
+        let (_dir, path) = sample();
+        let id = set_reparse(&path, &CLOUD, false, None, b"downloaded bytes");
+        let image = Arc::new(Image::open(&path).unwrap());
+        let vol = &image.volumes[0];
+        let stat = vol.stat(id).unwrap();
+        assert!(stat.reparse_point);
+        assert_eq!(stat.size, 16);
+        assert_eq!(
+            vol.reparse_point(id).unwrap(),
+            Some(ReparsePoint::LocalData(0x9000_601a))
+        );
+        let mut content = Vec::new();
+        image
+            .file_reader(0, id)
+            .unwrap()
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"downloaded bytes");
+        assert_eq!(vol.read(id, 11, 100).unwrap(), b"bytes");
+
+        // An online-only file is a sparse placeholder: never return its zeros.
+        let (_dir, path) = sample();
+        let id = set_reparse(&path, &CLOUD, true, None, &[]);
+        let image = Arc::new(Image::open(&path).unwrap());
+        let vol = &image.volumes[0];
+        assert_eq!(vol.stat(id).unwrap().size, 4099);
+        assert_eq!(
+            vol.reparse_point(id).unwrap(),
+            Some(ReparsePoint::Other(Some(0x9000_601a)))
+        );
+        assert!(image.file_reader(0, id).is_err());
+        assert!(vol.read(id, 0, 512).is_err());
+
+        // A symbolic link stands for another file, even when it has data of its own.
+        let (_dir, path) = sample();
+        let link = [0x0c, 0, 0, 0xa0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let id = set_reparse(&path, &link, false, None, b"not the target");
+        let image = Arc::new(Image::open(&path).unwrap());
+        assert_eq!(
+            image.volumes[0].reparse_point(id).unwrap(),
+            Some(ReparsePoint::Other(Some(0xa000_000c)))
+        );
+        assert!(image.file_reader(0, id).is_err());
+    }
+
+    // Append a resident reparse attribute to a record that keeps its other attributes.
+    fn add_reparse(path: &Path, target: &str, point: &[u8]) -> u64 {
+        let image = Image::open(path).unwrap();
+        let vol = &image.volumes[0];
+        let id = record_of(vol, target);
+        let mut bytes = vol.fs.read_record(id).unwrap();
+        let header = MftRecordHeader::parse(&bytes).unwrap();
+        let mut end = usize::from(header.first_attribute_offset);
+        while bytes[end..end + 4] != [0xff; 4] {
+            end += u32::from_le_bytes(bytes[end + 4..end + 8].try_into().unwrap()) as usize;
+        }
+        let next = u16::from_le_bytes([bytes[40], bytes[41]]);
+        let mut tail = resident(ATTR_REPARSE_POINT, "", next, point);
+        tail.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]);
+        assert!(end + tail.len() <= bytes.len() - 8, "record has no room");
+        bytes[end..end + tail.len()].copy_from_slice(&tail);
+        bytes[24..28].copy_from_slice(&((end + tail.len()) as u32).to_le_bytes());
+        bytes[40..42].copy_from_slice(&(next + 1).to_le_bytes());
+        let patch = with_fixups(bytes, vol.fs.boot().bytes_per_sector.into());
+        let at = record_offset(vol, id);
+        drop(image);
+        patch_sample(path, at, &patch);
+        id
+    }
+
+    #[test]
+    fn cloud_folders_are_local_and_junctions_are_not() {
+        const FOLDER: &str = "C/Users/sample/Data/compressed";
+        let (_dir, path) = sample();
+        let id = add_reparse(&path, FOLDER, &CLOUD);
+        let image = Image::open(&path).unwrap();
+        let vol = &image.volumes[0];
+        assert!(vol.stat(id).unwrap().reparse_point);
+        assert_eq!(
+            vol.reparse_point(id).unwrap(),
+            Some(ReparsePoint::LocalData(0x9000_601a))
+        );
+        assert!(vol.list(id).unwrap().iter().any(|e| e.name == "text.log"));
+
+        let (_dir, path) = sample();
+        let id = add_reparse(&path, FOLDER, &[3, 0, 0, 0xa0, 0, 0, 0, 0]);
+        let image = Image::open(&path).unwrap();
+        assert_eq!(
+            image.volumes[0].reparse_point(id).unwrap(),
+            Some(ReparsePoint::Other(Some(0xa000_0003)))
+        );
     }
 
     #[test]
@@ -1572,7 +1696,7 @@ mod tests {
         invalid[20] = 4;
         for point in [&WOF[..], &WOF[..22], &wim[..], &invalid[..]] {
             let (_dir, path) = sample();
-            let id = set_reparse(&path, point, true, None);
+            let id = set_reparse(&path, point, true, None, &[]);
             let image = Arc::new(Image::open(&path).unwrap());
             assert!(image.file_reader(0, id).is_err());
             assert!(image.volumes[0].read(id, 0, 512).is_err());
