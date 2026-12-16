@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-16
+
+- Adopt shared workspace version 1.4.0. No changes to the VHDX reader.
+
 ## [1.3.0] - 2026-12-09
 
 - Adopt shared workspace version 1.3.0. No changes to the VHDX reader.
