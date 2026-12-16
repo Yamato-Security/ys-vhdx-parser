@@ -33,3 +33,31 @@ when a callback has already detached the image. The CLI and orchestration remain
 The VHDX reader is the workspace's `ys-vhdx-parser`; `ntfs-core`, `fuser` and `ctrlc`
 provide NTFS decoding, the FUSE protocol and signal delivery respectively. Source
 images are opened read-only and writes through the mount are refused.
+
+## Reparse metadata and logical reads
+
+`Volume::stat` keeps `reparse_point` set for compressed files. Call
+`Volume::reparse_point(record)` to distinguish the following cases.
+
+- `ReparsePoint::Wof` indicates a local [WOF file provider](https://learn.microsoft.com/en-us/windows/win32/api/wofapi/ns-wofapi-wof_file_compression_info_v1).
+  `Image::file_reader`, `Volume::read` and Linux FUSE return the logical file.
+  XPRESS4K, XPRESS8K, XPRESS16K and LZX are supported. Seek reads decode only
+  overlapping chunks, in batches of up to 64. The original compressed bytes
+  remain available through `Image::stream_reader` with `Stream::Data("WofCompressedData".into())`.
+- `ReparsePoint::AppExecLink` returns the original reparse buffer for a
+  Windows app execution alias. Save it separately as metadata if needed.
+- `ReparsePoint::LocalData` carries another provider's tag on a record whose
+  unnamed stream is completely stored on the volume, such as a downloaded
+  OneDrive file or a OneDrive folder. Reads return that stream, and a
+  directory's own index lists its children. The provider is never called.
+- `ReparsePoint::Other` identifies a link, junction or mount point, a tag whose
+  data isn't all on the volume (an online-only OneDrive file, deduplicated or
+  WIM-backed data), or a flag-only entry without a tag. A sparse range or
+  LZNT1 compression is treated as data that may be missing.
+
+Alias and `Other` file opens fail. No target paths are resolved. When walking
+a tree, skip directories whose reparse point is `Other`; their targets are
+elsewhere. Malformed metadata and damaged compressed chunks return errors. A
+successful range read checks the chunks it touches and does not verify the
+integrity of the rest of the file. Uninitialized LZNT1 data reads as logical
+zeros, even when the underlying clusters contain stale bytes.

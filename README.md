@@ -3,7 +3,7 @@
 Yamato Security's VHDX reader and read-only NTFS/FUSE mounting libraries, used by
 [Juntei](https://github.com/Yamato-Security/juntei).
 
-Both crates are version 1.3.0 and use Rust edition 2024. Building the workspace
+Both crates are version 1.4.0 and use Rust edition 2024. Building the workspace
 requires Rust 1.88 or newer.
 
 | Crate | Rust library | Purpose | License |
@@ -100,7 +100,12 @@ juntei auto-parse -d collections --vhdx -o parsed
 
 The mounting view uses exact stored names and standard-information timestamps.
 DOS aliases and alternate data streams are not exposed. EFS content is unreadable.
-Compressed content is materialized only on read, up to 1 GiB per file. The content
+Windows Overlay Filter (WOF) file-provider data is decoded by chunk on demand.
+XPRESS4K, XPRESS8K, XPRESS16K and LZX work through the native reader and FUSE.
+See [reparse metadata and logical reads](mount/README.md#reparse-metadata-and-logical-reads)
+for supported tags and limits.
+
+Ordinary initialized LZNT1 content is materialized on read, up to 1 GiB per file. The content
 cache normally retains at most 64 MiB; a larger accepted file occupies it alone.
 Callers should arrange unmounting on normal completion and interruption; Juntei
 provides that lifecycle around these APIs.

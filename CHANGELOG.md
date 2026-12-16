@@ -1,10 +1,18 @@
 # Changes
 
-## Unreleased
+## 1.4.0 - 2026-12-16
 
-- Report partitions that extend beyond the disk image while keeping readable NTFS evidence available.
-- Read MFT and directory index records on native 4 KiB-sector NTFS volumes.
-- Expose the NTFS logical sector size and reparse-point status to image collectors.
+- Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.4.0. The VHDX reader itself is unchanged.
+
+- `ys-vhdx-mount`: read local WOF file-provider data by chunk in NTFS images and Linux FUSE. Support XPRESS4K, XPRESS8K, XPRESS16K and LZX.
+- `ys-vhdx-mount`: expose app execution alias buffers as metadata and refuse to open aliases or unsupported reparse points as ordinary files.
+- `ys-vhdx-mount`: read files and folders of other reparse providers, such as downloaded OneDrive files, when their unnamed stream is completely stored on the volume. Links, junctions, mount points and online-only files stay unreadable.
+- `ys-vhdx-mount`: report a missing first NTFS data extent as an error so a damaged file cannot be collected as a valid empty file.
+- `ys-vhdx-mount`: return logical zeros for uninitialized LZNT1 ranges without decoding stale clusters.
+- `ys-vhdx-mount`: update the Linux FUSE adapter to fuser 0.20 and refresh compatible locked dependencies.
+- `ys-vhdx-mount`: report partitions that extend beyond the disk image while keeping readable NTFS evidence available.
+- `ys-vhdx-mount`: read MFT and directory index records on native 4 KiB-sector NTFS volumes.
+- `ys-vhdx-mount`: expose the NTFS logical sector size and reparse-point status to image collectors.
 
 ## 1.3.0 - 2026-12-09
 

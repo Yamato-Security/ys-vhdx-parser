@@ -218,6 +218,11 @@ impl Filesystem for ImageFs {
         match self.node(ino) {
             Some(Node::Record(volume, record)) => match self.stat(volume, record) {
                 Ok(stat) if !stat.directory => {
+                    if stat.reparse_point
+                        && let Err(e) = self.image.volumes[volume].check_reparse_data(record)
+                    {
+                        return reply.error(errno(e));
+                    }
                     reply.opened(FileHandle(0), FopenFlags::FOPEN_KEEP_CACHE)
                 }
                 Ok(_) => reply.error(Errno::EISDIR),
