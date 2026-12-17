@@ -25,6 +25,28 @@ Hayabusa reuse the same read-only mounting implementation.
 - `Mounted::unmount`: unmount and join the worker threads; dropping it also unmounts.
 - `image_mount::unmount_on_interrupt`: opt in to a process-wide signal handler.
 
+## Offline Windows drive letters
+
+`Volume::partition_id` identifies a basic partition using its MBR disk signature and
+absolute byte offset or its unique GPT partition GUID. The GPT header and entry array
+must pass their CRC checks. Damaged or duplicate identifiers and bare NTFS volumes
+remain readable without an automatic drive assignment.
+
+`Image::windows_system_hive` reads a single installation's `Windows/System32/config/SYSTEM`
+and sibling logs into memory, up to 512 MiB combined. It never follows links or
+searches nested collection directories. Parse those files with a registry reader,
+replay a dirty hive, and pass the drive letters and binary `MountedDevices` values to
+`Image::drive_letters`. The [registry format reference](https://github.com/libyal/winreg-kb/blob/main/docs/sources/system-keys/Mounted-devices.md)
+describes the `\DosDevices\X:` records. Skip automatic assignments when the hive is
+unrecoverable or more than one installation is present.
+
+The returned slots follow `Image::volumes` in order. An explicit `DriveOverride` such as
+`D=Volume-3` selects the third readable NTFS volume. The assignment replaces a previous
+match on either side, including an automatic match. Reusing a letter or volume in two
+overrides is an error. `DriveLetter::source()` records `MountedDevices` or `Manual`.
+
+## Mounting
+
 FUSE 3 and `/dev/fuse` are required only for mounting; direct image and NTFS file reads need no driver, mount helper, or administrator privileges. Do not install multiple process-wide
 interrupt handlers. Mount creation and registration are synchronized with the handler;
 registered handles remain usable after the worker starts. `Mounted::unmount` also works

@@ -171,9 +171,13 @@ impl Image {
         let mut ntfs = 0;
         for partition in partitions(&disk, size, sector)? {
             match partition {
-                Partition::Ntfs { start, len } => {
+                Partition::Ntfs {
+                    start,
+                    len,
+                    identity,
+                } => {
                     ntfs += 1;
-                    match Volume::open(disk.clone(), start, len) {
+                    match Volume::open(disk.clone(), start, len, identity) {
                         Ok(volume) => {
                             // A raw NTFS volume can have no partition table to check.
                             if start == 0 && len == size {
@@ -466,6 +470,9 @@ struct CompressedCache {
 
 /// One NTFS volume of an image.
 pub struct Volume {
+    /// Identity for matching Windows MountedDevices. Unknown for an unpartitioned volume
+    /// or if the table does not supply a unique, trustworthy identifier.
+    pub partition_id: Option<PartitionId>,
     /// Where it starts on the disk, in bytes.
     pub start: u64,
     /// Its length in bytes.
@@ -485,10 +492,16 @@ impl Volume {
         self.fs.boot().bytes_per_sector
     }
 
-    fn open(disk: Disk, start: u64, len: u64) -> io::Result<Volume> {
+    fn open(
+        disk: Disk,
+        start: u64,
+        len: u64,
+        partition_id: Option<PartitionId>,
+    ) -> io::Result<Volume> {
         let fs = NtfsFs::open(Window::new(disk.clone(), start, len)).map_err(other)?;
         let cluster_size = fs.boot().cluster_size();
         Ok(Volume {
+            partition_id,
             start,
             len,
             fs,
@@ -1108,11 +1121,45 @@ fn read_runs<R: Read + Seek>(
     ))
 }
 
+/// A Windows partition identifier in disk byte order. A GPT ID is the unique partition
+/// GUID (bytes 16..32 of the entry), distinct from the type GUID and volume name.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PartitionId {
+    /// Disk signature and absolute starting byte offset, including for logical partitions.
+    Mbr { signature: u32, offset: u64 },
+    /// The raw 16 bytes of the unique partition GUID.
+    Gpt([u8; 16]),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Candidate {
+    start: u64,
+    len: u64,
+    identity: Option<PartitionId>,
+}
+
+impl Candidate {
+    fn mbr(signature: u32, start: u64, len: u64) -> Self {
+        Self {
+            start,
+            len,
+            identity: (signature != 0 && start != 0).then_some(PartitionId::Mbr {
+                signature,
+                offset: start,
+            }),
+        }
+    }
+}
+
 /// A partition that holds a Windows volume, by the file system its boot sector names.
 #[derive(Debug, PartialEq, Eq)]
 enum Partition {
     /// An NTFS volume of `len` bytes from byte `start`.
-    Ntfs { start: u64, len: u64 },
+    Ntfs {
+        start: u64,
+        len: u64,
+        identity: Option<PartitionId>,
+    },
     /// A partition that could not be identified or opened.
     Problem { start: u64, why: String },
 }
@@ -1125,7 +1172,12 @@ fn read_boot_sector<R: Read + Seek>(reader: &mut R, start: u64) -> io::Result<[u
     Ok(boot)
 }
 
-fn classify(boot: &[u8; 512], start: u64, len: u64) -> Option<Partition> {
+fn classify(
+    boot: &[u8; 512],
+    start: u64,
+    len: u64,
+    identity: Option<PartitionId>,
+) -> Option<Partition> {
     // BitLocker To Go uses a FAT discovery volume. The identifier at byte 424 is
     // 4967d63b-2e29-4ad8-8399-f6a339e3d001 in Windows GUID byte order.
     const TO_GO_ID: [u8; 16] = [
@@ -1133,7 +1185,13 @@ fn classify(boot: &[u8; 512], start: u64, len: u64) -> Option<Partition> {
         0x01,
     ];
     let why = match &boot[3..11] {
-        b"NTFS    " => return Some(Partition::Ntfs { start, len }),
+        b"NTFS    " => {
+            return Some(Partition::Ntfs {
+                start,
+                len,
+                identity,
+            });
+        }
         b"-FVE-FS-" => "BitLocker-encrypted volume, which can't be read without decrypting it",
         b"MSWIN4.1" if boot[424..440] == TO_GO_ID => {
             "BitLocker To Go volume, which can't be read without decrypting it"
@@ -1160,28 +1218,47 @@ fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>>
     })?;
     // A volume without a partition table. Its boot sector also ends in 55 AA, so it must not
     // be read as an MBR.
-    if let Some(volume) = classify(&first, 0, size) {
+    if let Some(volume) = classify(&first, 0, size, None) {
         return Ok(vec![volume]);
     }
     let mut found = Vec::new();
     let mut candidates = Vec::new();
     if first.get(510..512) == Some(&[0x55, 0xAA]) {
+        let signature = u32::from_le_bytes([first[440], first[441], first[442], first[443]]);
         let entries = mbr_entries(&first);
         if entries.iter().any(|e| e.0 == 0xEE) {
             candidates.extend(gpt_partitions(&mut reader, sector, &mut found)?);
         } else {
             for &(kind, lba, sectors) in &entries {
                 if matches!(kind, 0x05 | 0x0F | 0x85) {
-                    candidates.extend(extended_partitions(&mut reader, lba, sector, &mut found)?);
+                    candidates.extend(
+                        extended_partitions(&mut reader, lba, sector, &mut found)?
+                            .into_iter()
+                            .map(|(start, len)| Candidate::mbr(signature, start, len)),
+                    );
                 } else if kind != 0 {
                     let start = sector_bytes(lba, sector)?;
                     let len = sector_bytes(sectors, sector)?;
-                    candidates.push((start, len));
+                    candidates.push(Candidate::mbr(signature, start, len));
                 }
             }
         }
     }
-    for (start, declared) in candidates {
+    // A duplicate ID or offset is ambiguous even if one of those entries is unreadable,
+    // encrypted or non-NTFS. Count them before filtering by filesystem.
+    let mut counts = HashMap::new();
+    let mut offsets = HashMap::new();
+    for candidate in &candidates {
+        *counts.entry(candidate.identity).or_insert(0usize) += 1;
+        *offsets.entry(candidate.start).or_insert(0usize) += 1;
+    }
+    for Candidate {
+        start,
+        len: declared,
+        identity,
+    } in candidates
+    {
+        let identity = identity.filter(|_| counts[&identity] == 1 && offsets[&start] == 1);
         if declared == 0 {
             continue;
         }
@@ -1196,7 +1273,7 @@ fn partitions(disk: &Disk, size: u64, sector: u64) -> io::Result<Vec<Partition>>
             }
         }
         match read_boot_sector(&mut reader, start) {
-            Ok(boot) => found.extend(classify(&boot, start, available)),
+            Ok(boot) => found.extend(classify(&boot, start, available, identity)),
             Err(e) => found.push(Partition::Problem {
                 start,
                 why: format!("could not read boot sector: {e}"),
@@ -1283,13 +1360,14 @@ fn extended_partitions<R: Read + Seek>(
     ))
 }
 
-/// The partitions of a GPT: (start, length) in bytes.
+/// Keep readable evidence even if the GPT is damaged. Trust the partition GUIDs only
+/// if both the primary header and the complete entry array pass their CRCs.
 fn gpt_partitions<R: Read + Seek>(
     reader: &mut R,
     sector: u64,
     problems: &mut Vec<Partition>,
-) -> io::Result<Vec<(u64, u64)>> {
-    let header = read_at(reader, sector, 92)?;
+) -> io::Result<Vec<Candidate>> {
+    let mut header = read_at(reader, sector, 92)?;
     if header.get(..8) != Some(b"EFI PART") {
         return Ok(Vec::new());
     }
@@ -1299,6 +1377,12 @@ fn gpt_partitions<R: Read + Seek>(
     if !(128..=4096).contains(&entry_size) {
         return Ok(Vec::new());
     }
+    let expected_crc = u32_at(88);
+    let expected_header = u32_at(16);
+    let mut trusted = u32_at(12) == 92 && u64_at(24) == 1 && table >= 2 && count == u32_at(80);
+    header[16..20].fill(0);
+    trusted &= crc32fast::hash(&header) == expected_header;
+    let mut crc = crc32fast::Hasher::new();
     let table_offset = table
         .checked_mul(sector)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "GPT table offset overflows"))?;
@@ -1310,16 +1394,18 @@ fn gpt_partitions<R: Read + Seek>(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "GPT entry offset overflows")
             })?;
-        let entry = match read_at(reader, offset, 128) {
+        let entry = match read_at(reader, offset, entry_size as usize) {
             Ok(entry) => entry,
             Err(e) => {
                 problems.push(Partition::Problem {
                     start: offset,
                     why: format!("cannot read GPT entry {i}: {e}"),
                 });
+                trusted = false;
                 break;
             }
         };
+        crc.update(&entry);
         if entry[..16].iter().all(|&b| b == 0) {
             continue;
         }
@@ -1335,7 +1421,21 @@ fn gpt_partitions<R: Read + Seek>(
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "GPT partition length overflows")
                 })?;
-            out.push((start, len));
+            let mut guid = [0u8; 16];
+            guid.copy_from_slice(&entry[16..32]);
+            let identity = (guid != [0; 16] && first != 0).then_some(PartitionId::Gpt(guid));
+            out.push(Candidate {
+                start,
+                len,
+                identity,
+            });
+        } else {
+            trusted = false;
+        }
+    }
+    if !trusted || crc.finalize() != expected_crc {
+        for candidate in &mut out {
+            candidate.identity = None;
         }
     }
     Ok(out)
@@ -1887,11 +1987,102 @@ mod tests {
         io::Cursor::new(bytes)
     }
 
+    fn partition_ids(bytes: Vec<u8>, sector: u64) -> Vec<Option<PartitionId>> {
+        let size = bytes.len() as u64;
+        let disk: Disk = Arc::new(Mutex::new(Box::new(io::Cursor::new(bytes))));
+        partitions(&disk, size, sector)
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| match p {
+                Partition::Ntfs { identity, .. } => Some(identity),
+                Partition::Problem { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mbr_and_logical_partitions_use_absolute_byte_offsets_on_4kn() {
+        let mut disk = vec![0; 4096 * 8];
+        let sig = 0x1234_abcd_u32;
+        disk[440..444].copy_from_slice(&sig.to_le_bytes());
+        for (base, position, kind, start) in [(0, 0, 7, 1), (0, 1, 0x0f, 2), (2 * 4096, 0, 7, 3)] {
+            disk[base + 510..base + 512].copy_from_slice(&[0x55, 0xaa]);
+            let row = base + 446 + 16 * position;
+            disk[row + 4] = kind;
+            disk[row + 8] = start;
+            disk[row + 12] = 1;
+        }
+        for start in [1, 5] {
+            disk[start * 4096 + 3..start * 4096 + 11].copy_from_slice(b"NTFS    ");
+        }
+        assert_eq!(
+            partition_ids(disk.clone(), 4096),
+            [
+                Some(PartitionId::Mbr {
+                    signature: sig,
+                    offset: 4096
+                }),
+                Some(PartitionId::Mbr {
+                    signature: sig,
+                    offset: 20480
+                })
+            ]
+        );
+        disk[440..444].fill(0);
+        assert_eq!(partition_ids(disk, 4096), [None, None]);
+    }
+
+    fn gpt_disk(duplicate: bool) -> Vec<u8> {
+        let mut disk = gpt(2, 4, 4).into_inner();
+        disk.resize(6 * 512, 0);
+        disk[450] = 0xee;
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        disk[512 + 12] = 92;
+        disk[512 + 24] = 1;
+        disk[512 + 80] = 2;
+        disk[1040..1056].fill(0xa5);
+        disk[4 * 512 + 3..4 * 512 + 11].copy_from_slice(b"NTFS    ");
+        if duplicate {
+            // The other partition can't be read as NTFS but has the same ID.
+            disk.copy_within(1024..1152, 1152);
+            disk[1152 + 32] = 5;
+            disk[1152 + 40] = 5;
+        }
+        let table_crc = crc32fast::hash(&disk[1024..1280]);
+        disk[512 + 88..512 + 92].copy_from_slice(&table_crc.to_le_bytes());
+        let header_crc = crc32fast::hash(&disk[512..512 + 92]);
+        disk[512 + 16..512 + 20].copy_from_slice(&header_crc.to_le_bytes());
+        disk
+    }
+
+    #[test]
+    fn only_trust_unique_gpt_ids_with_valid_header_and_table() {
+        assert_eq!(
+            partition_ids(gpt_disk(false), 512),
+            [Some(PartitionId::Gpt([0xa5; 16]))]
+        );
+        assert_eq!(partition_ids(gpt_disk(true), 512), [None]);
+        for at in [512 + 56, 1024 + 16, 1152 + 72] {
+            let mut disk = gpt_disk(false);
+            disk[at] ^= 1;
+            assert_eq!(partition_ids(disk, 512), [None]);
+        }
+        let mut raw = vec![0; 512];
+        raw[3..11].copy_from_slice(b"NTFS    ");
+        raw[440..444].fill(0xf2);
+        raw[510..].copy_from_slice(&[0x55, 0xaa]);
+        assert_eq!(partition_ids(raw, 512), [None]);
+    }
+
     #[test]
     fn gpt_offsets_and_lengths_do_not_wrap() {
         assert_eq!(
             gpt_partitions(&mut gpt(2, 3, 4), 512, &mut Vec::new()).unwrap(),
-            [(1536, 1024)]
+            [Candidate {
+                start: 1536,
+                len: 1024,
+                identity: None
+            }]
         );
         assert!(gpt_partitions(&mut gpt(u64::MAX, 3, 4), 512, &mut Vec::new()).is_err());
         assert!(gpt_partitions(&mut gpt(2, u64::MAX, u64::MAX), 512, &mut Vec::new()).is_err());
@@ -1907,7 +2098,11 @@ mod tests {
         let mut problems = Vec::new();
         assert_eq!(
             gpt_partitions(&mut io::Cursor::new(disk), 512, &mut problems).unwrap(),
-            [(4096, 1024)]
+            [Candidate {
+                start: 4096,
+                len: 1024,
+                identity: None
+            }]
         );
         assert!(
             matches!(&problems[..], [Partition::Problem { start: 1152, why }] if why.contains("GPT entry 1"))

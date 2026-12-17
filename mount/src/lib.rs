@@ -18,6 +18,7 @@
 
 //! Cross-platform read-only NTFS image access. FUSE mounting additionally requires Linux.
 
+pub mod drives;
 pub mod image;
 #[cfg(target_os = "linux")]
 pub mod image_mount;

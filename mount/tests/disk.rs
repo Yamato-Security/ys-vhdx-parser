@@ -52,6 +52,19 @@ fn read_file(volume: &Volume, path: &str) -> Vec<u8> {
 }
 
 #[test]
+fn a_collection_container_does_not_take_its_inner_windows_drive_letter() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = Image::open(&sample(directory.path())).unwrap();
+    // This image contains C/Windows rather than Windows at the partition root.
+    assert!(image.windows_system_hive().unwrap().is_none());
+    assert_eq!(image.drive_letters([], &[]).unwrap(), [None]);
+    let manual = ["D=Volume-1".parse().unwrap()];
+    let drive = image.drive_letters([], &manual).unwrap()[0].unwrap();
+    assert_eq!(drive.letter(), 'D');
+    assert_eq!(drive.source(), "Manual");
+}
+
+#[test]
 fn a_disk_from_another_reader_reads_as_the_vhdx_does() {
     let directory = tempfile::tempdir().unwrap();
     let path = sample(directory.path());
