@@ -11,6 +11,7 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+crc32fast = "1.5"
 vhdx = { package = "ys-vhdx-parser", version = "1.4.0", path = "../core" }
 # Upstream PR 19 fixes the 512-byte NTFS fixup stride on 4Kn media.
 # Switch back to a crates.io release once it includes this fix.
