@@ -1,8 +1,10 @@
 # Changes
 
-## Unreleased
+## 1.5.0 - 2026-12-18
 
-- `ys-vhdx-mount` now matches Windows drive letters to MBR and GPT partitions in offline images. Callers can read the SYSTEM hive and logs, supply recovered `MountedDevices` values and override specific drive assignments. Ambiguous or damaged identifiers leave the volume unlettered.
+- Version both `ys-vhdx-parser` and `ys-vhdx-mount` as 1.5.0. The VHDX reader itself is unchanged.
+
+- `ys-vhdx-mount`: match Windows drive letters to MBR and GPT partitions in offline images. Callers can read the SYSTEM hive and logs, supply recovered `MountedDevices` values and override specific drive assignments. Ambiguous or damaged identifiers leave the volume unlettered.
 
 ## 1.4.0 - 2026-12-16
 
